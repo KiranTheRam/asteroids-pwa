@@ -4,9 +4,13 @@
 // and the world rotates beneath it. The front hemisphere is drawn; the far side
 // is hidden behind the limb. Progression (score/lives/combo/power-ups/minerals)
 // is shared with the 2D Game via the `g` reference.
-import { CFG, COLORS, POWERUPS, TAU, rand, randInt, clamp } from './config.js';
+import { CFG, COLORS, POWERUPS, TAU, rand, randInt, clamp, compact } from './config.js';
 import { sfx } from './audio.js';
-import { settings } from './settings.js';
+import { settings, DEFAULTS } from './settings.js';
+import {
+  glow, glowStroke, drawSprite, setSpriteZoom, tracePoly, strokePath, strokeCircle, fillDot,
+  drawShip, drawMine, drawHunter, drawSniper, drawWell, drawPowerup, drawReticle,
+} from './render.js';
 
 // ---- vec3 helpers ----
 const V = {
@@ -34,21 +38,42 @@ const tangent = (p, v) => V.sub(v, V.scale(p, V.dot(v, p)));
 const signedAngle = (n, a, b) => Math.atan2(V.dot(V.cross(a, b), n), V.dot(a, b));
 
 // Move an entity with tangent angular velocity e.v along its great circle.
+// Runs for every entity and particle each step, so it works in place.
 function moveP(e, dt) {
-  const sp = V.len(e.v);
-  if (sp > 1e-6) {
-    const axis = V.norm(V.cross(e.p, e.v));
-    e.p = V.norm(rotAxis(e.p, axis, sp * dt));
-    e.v = V.scale(V.norm(tangent(e.p, e.v)), sp); // parallel-transport, keep speed
+  const p = e.p, v = e.v;
+  const sp = Math.hypot(v[0], v[1], v[2]);
+  if (sp < 1e-6) return;
+  const c = Math.cos(sp * dt), s = Math.sin(sp * dt);
+  for (let i = 0; i < 3; i++) {
+    const pi = p[i], ti = v[i] / sp;
+    p[i] = pi * c + ti * s;
+    v[i] = ti * c - pi * s;
   }
+  // renormalise so rounding can't lift it off the sphere or untangent v
+  const l = Math.hypot(p[0], p[1], p[2]);
+  p[0] /= l; p[1] /= l; p[2] /= l;
+  const d = v[0] * p[0] + v[1] * p[1] + v[2] * p[2];
+  v[0] -= p[0] * d; v[1] -= p[1] * d; v[2] -= p[2] * d;
+  const k = sp / Math.hypot(v[0], v[1], v[2]);
+  v[0] *= k; v[1] *= k; v[2] *= k;
 }
 
-// Camera basis at the ship: zc points to viewer, xc = screen right, yc = screen up.
-function cameraBasis(p) {
-  let up = tangent(p, NORTH);
+// Carry a tangent direction u along the same great-circle step moveP takes, so
+// it keeps its angle to the path instead of being re-derived at the new point.
+function transport(u, p, v, dt) {
+  const sp = V.len(v);
+  if (sp < 1e-6) return u;
+  const t = V.scale(v, 1 / sp), k = V.dot(u, t);
+  const c = Math.cos(sp * dt), s = Math.sin(sp * dt);
+  return V.add(u, V.sub(V.scale(t, k * (c - 1)), V.scale(p, k * s)));
+}
+
+// Camera basis at p: zc points to viewer, xc = screen right, yc = screen up.
+function cameraBasis(p, upHint = NORTH) {
+  let up = tangent(p, upHint);
   if (V.len(up) < 1e-3) up = tangent(p, [1, 0, 0]);
   up = V.norm(up);
-  const zc = p;
+  const zc = [...p];
   const xc = V.norm(V.cross(up, zc));
   const yc = V.cross(zc, xc);
   return { xc, yc, zc };
@@ -73,10 +98,23 @@ const PC = {
   crystalShards: 3, crystalSpeed: 1.7, iceShards: 4, maxAsteroids: 160,
 };
 
+// Latitude/longitude grid as polylines of unit vectors.
+const GRID = [];
+{
+  const at = (la, lo) => [Math.cos(la) * Math.cos(lo), Math.sin(la), Math.cos(la) * Math.sin(lo)];
+  for (const deg of [-60, -30, 0, 30, 60]) {
+    GRID.push(Array.from({ length: 49 }, (_, i) => at(deg * Math.PI / 180, (i / 48) * TAU)));
+  }
+  for (let k = 0; k < 12; k++) {
+    GRID.push(Array.from({ length: 25 }, (_, i) => at((i / 24 - 0.5) * Math.PI, (k / 12) * TAU)));
+  }
+}
+
 export class PlanetField {
   constructor(game) {
     this.g = game;
-    // empty until start(); lets the title screen render a bare globe safely
+    this.q = { sx: 0, sy: 0, cz: 0 }; // scratch result of _project
+    // empty until start()
     this.ship = null;
     this.asteroids = []; this.bullets = []; this.hunters = []; this.mines = [];
     this.snipers = []; this.ufos = []; this.wells = []; this.powerups = []; this.particles = [];
@@ -84,6 +122,7 @@ export class PlanetField {
 
   start() {
     this.ship = { p: [0, 0, 1], h: [0, 1, 0], v: [0, 0, 0], ang: PC.shipAng, invuln: PC.invuln, thrust: false, puff: 0 };
+    this.cam = cameraBasis(this.ship.p);
     this.asteroids = [];
     this.bullets = [];
     this.hunters = [];
@@ -101,7 +140,7 @@ export class PlanetField {
     this.sniperTimer = rand(...PC.sniperEvery);
     this.ufoTimer = rand(...PC.ufoEvery);
     this.gravTimer = rand(...PC.gravEvery);
-    if ((this.g.rl?.upgrades?.startShield || 0) >= 1) this.g.pu.shield = 3;
+    this.g.grantStartShield(PC.invuln);
     this._startWave(1);
   }
 
@@ -134,7 +173,10 @@ export class PlanetField {
     if (this.asteroids.length >= PC.maxAsteroids) return null; // never let counts explode
     const n = randInt(9, 13);
     const verts = [];
-    for (let i = 0; i < n; i++) verts.push({ a: (i / n) * TAU, r: rand(0.72, 1.12) });
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * TAU, r = rand(0.72, 1.12);
+      verts.push(Math.cos(a) * r, Math.sin(a) * r);
+    }
     const a = {
       p, tier, ang: PC.astAng[tier], score: CFG.astTiers[tier].score,
       v: V.scale(this._randTangent(p), PC.astSpeed[tier] * rand(0.8, 1.2)),
@@ -171,10 +213,9 @@ export class PlanetField {
       if (this.comboTimer <= 0) { g.comboCount = 0; g.mult = 1; }
     }
     const hdt = g.pu.slow > 0 ? dt * PC.slowFactor : dt;
-    const cam = cameraBasis(this.ship.p);
 
-    this._updateShip(dt, cam);
-    this._fireStep(dt, cam);
+    this._updateShip(dt);
+    this._fireStep(dt);
 
     for (const b of this.bullets) {
       const dtb = b.enemy ? hdt : dt;
@@ -193,10 +234,10 @@ export class PlanetField {
 
     this._collisions();
 
-    this._advanceWaveIfClear(dt, cam);
+    if (g.lives > 0) this._advanceWaveIfClear(hdt);
   }
 
-  _advanceWaveIfClear(dt, cam) {
+  _advanceWaveIfClear(dt) {
     this.asteroids = this.asteroids.filter((a) => {
       return !a.dead
         && Array.isArray(a.p) && Array.isArray(a.v)
@@ -204,7 +245,7 @@ export class PlanetField {
     });
 
     const clear = this.asteroids.length === 0;
-    const visible = !clear && this.asteroids.some((a) => V.dot(a.p, cam.zc) > -a.ang);
+    const visible = !clear && this.asteroids.some((a) => V.dot(a.p, this.ship.p) > -a.ang);
 
     if (clear || (!visible && (this.noAsteroidTimer += dt) >= CFG.waveStragglerGrace)) {
       this.asteroids = [];
@@ -217,22 +258,28 @@ export class PlanetField {
     if (visible) this.noAsteroidTimer = 0;
   }
 
-  _updateShip(dt, cam) {
+  _updateShip(dt) {
     const s = this.ship, g = this.g;
     s.thrust = false;
     if (g.steer.active && g.steer.thrust > 0) {
-      const des = screenDir(g.steer.angle, cam);
-      const delta = clamp(signedAngle(s.p, s.h, des), -PC.shipTurn * dt, PC.shipTurn * dt);
+      const des = screenDir(g.steer.angle, this.cam);
+      const turn = PC.shipTurn * settings.turn * dt;
+      const delta = clamp(signedAngle(s.p, s.h, des), -turn, turn);
       s.h = V.norm(tangent(s.p, rotAxis(s.h, s.p, delta)));
-      s.v = V.add(s.v, V.scale(s.h, PC.shipAccel * g.steer.thrust * dt));
+      s.v = V.add(s.v, V.scale(s.h, PC.shipAccel * settings.thruster * g.steer.thrust * dt));
       s.thrust = g.steer.thrust > 0.15;
     }
     s.v = V.scale(s.v, Math.pow(PC.shipFriction, dt));
     const sp = V.len(s.v);
     const max = PC.shipMax * (this.g.rlShipSpeed / CFG.shipMaxSpeed);
     if (sp > max) s.v = V.scale(s.v, max / sp);
+    // The camera rides along with the ship. Re-aiming it at north every frame
+    // made the view flip (and trap the ship) at the poles.
+    const up = transport(this.cam.yc, s.p, s.v, dt);
+    s.h = transport(s.h, s.p, s.v, dt);
     moveP(s, dt);
     s.h = V.norm(tangent(s.p, s.h));
+    this.cam = cameraBasis(s.p, up);
     if (s.invuln > 0) s.invuln -= dt;
     if (s.thrust && (s.puff -= dt) <= 0) {
       s.puff = 0.05;
@@ -241,11 +288,11 @@ export class PlanetField {
     }
   }
 
-  _fireStep(dt, cam) {
+  _fireStep(dt) {
     const g = this.g;
     this.fireCd = Math.max(0, this.fireCd - dt);
     if (!g.firing || this.fireCd > 0) return;
-    const dir = (settings.twinStick && g.aimHasDir) ? screenDir(g.fireAngle, cam) : this.ship.h;
+    const dir = g.aimHasDir ? screenDir(g.fireAngle, this.cam) : this.ship.h;
     this._fire(dir);
   }
 
@@ -290,7 +337,9 @@ export class PlanetField {
     for (const wl of this.wells) { wl.life -= dt; wl.t += dt; }
     this.wells = this.wells.filter((wl) => wl.life > 0);
 
-    const pull = (e) => {
+    // Drifting hazards have no friction, so cap what a well can add to them.
+    const pull = (e, cap) => {
+      const limit = Math.max(V.len(e.v), cap);
       for (const wl of this.wells) {
         const c = clamp(V.dot(wl.p, e.p), -1, 1);
         const ang = Math.acos(c);
@@ -298,11 +347,14 @@ export class PlanetField {
         const dir = V.norm(tangent(e.p, V.sub(wl.p, e.p)));
         e.v = V.add(e.v, V.scale(dir, PC.gravForce * (1 - ang / wl.ang) * dt));
       }
+      const sp = V.len(e.v);
+      if (sp > limit) e.v = V.scale(e.v, limit / sp);
     };
-    pull(this.ship);
-    for (const a of this.asteroids) pull(a);
-    for (const h of this.hunters) pull(h);
-    for (const m of this.mines) pull(m);
+    if (!this.wells.length) return;
+    pull(this.ship, Infinity);
+    for (const a of this.asteroids) pull(a, PC.astSpeed[a.tier] * 2.5);
+    for (const h of this.hunters) pull(h, PC.hunterMax);
+    for (const m of this.mines) pull(m, PC.mineDrift * 4);
   }
 
   _updateEnemies(dt, hdt) {
@@ -378,7 +430,7 @@ export class PlanetField {
 
   // ---------------- particles ----------------
   _burst(p, biasDir, n, color, spread, life = 0.6) {
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < n && this.particles.length < CFG.maxParticles; i++) {
       let dir = this._randTangent(p);
       if (biasDir) dir = V.norm(V.add(V.scale(V.norm(tangent(p, biasDir)), 0.7), V.scale(dir, 0.6)));
       this.particles.push({ p: [...p], v: V.scale(dir, spread * rand(0.4, 1)), life: life * rand(0.6, 1), maxLife: life, color });
@@ -386,12 +438,13 @@ export class PlanetField {
   }
 
   _updateParticles(dt) {
+    const drag = Math.pow(0.2, dt);
     for (const pt of this.particles) {
       moveP(pt, dt);
-      pt.v = V.scale(pt.v, Math.pow(0.2, dt));
+      pt.v[0] *= drag; pt.v[1] *= drag; pt.v[2] *= drag;
       pt.life -= dt;
     }
-    this.particles = this.particles.filter((pt) => pt.life > 0);
+    compact(this.particles, (pt) => pt.life <= 0);
   }
 
   // ---------------- scoring / power-ups / damage ----------------
@@ -443,7 +496,7 @@ export class PlanetField {
     if (!dead) {
       this.ship.v = [0, 0, 0];
       this.ship.invuln = PC.invuln;
-      if ((this.g.rl?.upgrades?.startShield || 0) >= 1) this.g.pu.shield = 3;
+      this.g.grantStartShield(PC.invuln);
     }
   }
 
@@ -486,7 +539,7 @@ export class PlanetField {
 
   _collisions() {
     const near = (a, b) => V.dot(a.p, b.p) > Math.cos(a.ang + b.ang);
-    const s = this.ship;
+    const s = this.ship, g = this.g;
 
     // player bullets vs asteroids
     for (const b of this.bullets) {
@@ -494,7 +547,7 @@ export class PlanetField {
       const n = this.asteroids.length;
       for (let i = 0; i < n; i++) {
         const a = this.asteroids[i];
-        if (!a.dead && near(b, a)) { if (!b.pierce) b.life = 0; this._destroyAsteroid(a); if (b.life <= 0) break; }
+        if (!a.dead && near(b, a) && g._strike(b, a)) { this._destroyAsteroid(a); if (b.life <= 0) break; }
       }
     }
     this.asteroids = this.asteroids.filter((a) => !a.dead);
@@ -504,8 +557,7 @@ export class PlanetField {
       for (const b of this.bullets) {
         if (b.enemy || b.life <= 0) continue;
         for (const e of list) {
-          if (e.dead || b.life <= 0 || !near(b, e)) continue;
-          if (!b.pierce) b.life = 0;
+          if (e.dead || b.life <= 0 || !near(b, e) || !g._strike(b, e)) continue;
           if (e.hp && e.hp > 1) { e.hp--; this._burst(e.p, null, 6, color, 0.7); continue; }
           e.dead = true; this._award(score); this._burst(e.p, null, big ? 22 : 16, color, big ? 1.3 : 1.0);
           this.g.shake.add(big ? 10 : 6); sfx.explode(big ? 1.3 : 0.8); this._drop(e.p);
@@ -533,9 +585,10 @@ export class PlanetField {
 
     for (const b of this.bullets) if (b.enemy && b.life > 0 && near(b, s)) { b.life = 0; this._hurt(); return; }
     for (const a of this.asteroids) if (near(s, a)) { if (this.g.pu.shield > 0) { this._destroyAsteroid(a); this.asteroids = this.asteroids.filter((x) => !x.dead); } this._hurt(); return; }
-    for (const list of [this.ufos, this.snipers, this.hunters]) {
+    for (const [list, score, color] of [[this.ufos, CFG.ufoScore, COLORS.ufo],
+      [this.snipers, CFG.sniperScore, COLORS.sniper], [this.hunters, CFG.hunterScore, COLORS.hunter]]) {
       for (const e of list) if (!e.dead && near(s, e)) {
-        if (this.g.pu.shield > 0) { e.dead = true; this._burst(e.p, null, 16, COLORS.ufo, 1.0); }
+        if (this.g.pu.shield > 0) { e.dead = true; this._award(score); this._burst(e.p, null, 16, color, 1.0); }
         this._hurt(); return;
       }
     }
@@ -546,16 +599,14 @@ export class PlanetField {
     }
   }
 
-  updateParticles(dt) { this._updateParticles(dt); }
-
   // ---------------- render ----------------
   render(ctx, play, shake) {
-    const R = 0.42 * Math.min(play.w, play.h);
+    setSpriteZoom(1);
+    // The FOV slider zooms the globe; its default gives a 0.42 fit.
+    const R = 0.42 * Math.min(play.w, play.h) * (DEFAULTS.fov / settings.fov);
     const cx = play.x + play.w / 2 + shake.x;
     const cy = play.y + play.h / 2 + shake.y;
-    const shipP = this.ship ? this.ship.p : [0, 0, 1];
-    const cam = cameraBasis(shipP);
-    const proj = (p) => ({ sx: cx + V.dot(p, cam.xc) * R, sy: cy - V.dot(p, cam.yc) * R, cz: V.dot(p, cam.zc) });
+    this.R = R; this.cx = cx; this.cy = cy;
 
     ctx.save();
     ctx.beginPath(); ctx.rect(play.x, play.y, play.w, play.h); ctx.clip();
@@ -563,172 +614,113 @@ export class PlanetField {
     // planet body + limb
     ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU);
     ctx.fillStyle = '#070709'; ctx.fill();
-    this._glow(ctx, COLORS.well, 12);
-    ctx.strokeStyle = COLORS.well; ctx.lineWidth = 2; ctx.globalAlpha = 0.7; ctx.stroke();
-    this._noGlow(ctx); ctx.globalAlpha = 1;
+    glowStroke(ctx, COLORS.well, 2, 0.7);
+    this._drawGrid(ctx);
 
-    this._drawGrid(ctx, proj, R);
+    for (const wl of this.wells) {
+      const q = this._project(wl.p);
+      if (q) drawWell(ctx, q.sx, q.sy, wl.ang * this._depth(q), clamp(wl.life / PC.gravLife, 0, 1), wl.t);
+    }
+    for (const p of this.powerups) {
+      if (p.life < 2.5 && Math.floor(p.life * 8) % 2 === 0) continue; // about to vanish
+      const q = this._project(p.p);
+      if (q) drawPowerup(ctx, q.sx, q.sy, this._px(p.ang, q), p.type, POWERUPS[p.type]);
+    }
+    for (const a of this.asteroids) this._drawAsteroid(ctx, a);
+    for (const m of this.mines) {
+      const q = this._project(m.p);
+      if (q) drawMine(ctx, q.sx, q.sy, this._px(m.ang, q), m.t * 2);
+    }
+    for (const h of this.hunters) {
+      const q = this._project(h.p);
+      if (q) drawHunter(ctx, q.sx, q.sy, this._px(h.ang, q), this._screenAngle(h.v));
+    }
+    for (const u of this.ufos) this._drawUfo(ctx, u);
+    for (const sn of this.snipers) {
+      const q = this._project(sn.p);
+      if (q) drawSniper(ctx, q.sx, q.sy, this._px(sn.ang, q));
+    }
+    for (const b of this.bullets) this._drawBullet(ctx, b);
+    for (const pt of this.particles) this._drawParticle(ctx, pt);
 
-    // wells (on surface)
-    for (const wl of this.wells) this._drawWell(ctx, wl, proj, R);
-    // powerups + asteroids + enemies + bullets
-    for (const p of this.powerups) this._drawPowerup(ctx, p, proj, R);
-    for (const a of this.asteroids) this._drawAsteroid(ctx, a, proj, R);
-    for (const m of this.mines) this._drawMine(ctx, m, proj, R);
-    for (const h of this.hunters) this._drawTriEnemy(ctx, h, proj, R, COLORS.hunter);
-    for (const u of this.ufos) this._drawDisc(ctx, u, proj, R, COLORS.ufo);
-    for (const sn of this.snipers) this._drawSniper(ctx, sn, proj, R);
-    for (const b of this.bullets) this._drawBullet(ctx, b, proj, R);
-    for (const pt of this.particles) this._drawParticle(ctx, pt, proj, R);
-
-    if (this.ship) this._drawShip(ctx, cx, cy, R, cam);
+    const s = this.ship, r = PC.shipAng * R * 1.1;
+    if (!(s.invuln > 0 && Math.floor(s.invuln * 10) % 2 === 0)) { // blink while invulnerable
+      drawShip(ctx, cx, cy, r, this._screenAngle(s.h), s.thrust, this.g.pu.shield > 0);
+      if (this.g.firing && this.g.aimHasDir) drawReticle(ctx, cx, cy, r, this.g.fireAngle);
+    }
 
     ctx.restore();
   }
 
-  _glow(ctx, color, amt) { if (settings.glow) { ctx.shadowColor = color; ctx.shadowBlur = amt; } }
-  _noGlow(ctx) { ctx.shadowBlur = 0; }
-
-  _drawGrid(ctx, proj, R) {
-    ctx.strokeStyle = '#1d1d24'; ctx.lineWidth = 1;
-    const line = (pts) => {
-      ctx.beginPath(); let pen = false;
-      for (const P of pts) {
-        const q = proj(P);
-        if (q.cz > PC.front) { if (!pen) { ctx.moveTo(q.sx, q.sy); pen = true; } else ctx.lineTo(q.sx, q.sy); }
-        else pen = false;
-      }
-      ctx.stroke();
-    };
-    for (const lat of [-60, -30, 0, 30, 60]) {
-      const la = lat * Math.PI / 180, pts = [];
-      for (let i = 0; i <= 48; i++) { const lo = (i / 48) * TAU; pts.push([Math.cos(la) * Math.cos(lo), Math.sin(la), Math.cos(la) * Math.sin(lo)]); }
-      line(pts);
-    }
-    for (let k = 0; k < 12; k++) {
-      const lo = (k / 12) * TAU, pts = [];
-      for (let i = 0; i <= 24; i++) { const la = -Math.PI / 2 + (i / 24) * Math.PI; pts.push([Math.cos(la) * Math.cos(lo), Math.sin(la), Math.cos(la) * Math.sin(lo)]); }
-      line(pts);
-    }
+  // Screen position of a surface point, or null when it is behind the limb.
+  // Returns a shared scratch object: read it before projecting again.
+  _project(p) {
+    const cz = V.dot(p, this.cam.zc);
+    if (cz <= PC.front) return null;
+    const q = this.q;
+    q.sx = this.cx + V.dot(p, this.cam.xc) * this.R;
+    q.sy = this.cy - V.dot(p, this.cam.yc) * this.R;
+    q.cz = cz;
+    return q;
   }
 
-  _size(ang, R, cz) { return ang * R * (0.4 + 0.6 * cz); }
+  _screenAngle(v) { return Math.atan2(-V.dot(v, this.cam.yc), V.dot(v, this.cam.xc)); }
 
-  _drawAsteroid(ctx, a, proj, R) {
-    const q = proj(a.p); if (q.cz <= PC.front) return;
-    const sz = this._size(a.ang, R, q.cz);
-    const c = Math.cos(a.rot), s = Math.sin(a.rot);
+  // Pixels per radian of entity size, shrinking toward the limb.
+  _depth(q) { return this.R * (0.4 + 0.6 * q.cz); }
+  // Whole-pixel radius, so cached sprites are shared between depths.
+  _px(ang, q) { return Math.max(2, Math.round(ang * this._depth(q))); }
+
+  _drawGrid(ctx) {
     ctx.beginPath();
-    for (let i = 0; i < a.verts.length; i++) {
-      const vv = a.verts[i], px = Math.cos(vv.a) * vv.r * sz, py = Math.sin(vv.a) * vv.r * sz;
-      const x = q.sx + px * c - py * s, y = q.sy + px * s + py * c;
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    for (const line of GRID) {
+      let pen = false;
+      for (const p of line) {
+        const q = this._project(p);
+        if (q) { if (pen) ctx.lineTo(q.sx, q.sy); else ctx.moveTo(q.sx, q.sy); }
+        pen = !!q;
+      }
     }
-    ctx.closePath();
-    ctx.strokeStyle = a.kind ? (COLORS[a.kind] || COLORS.fg) : COLORS.fg;
-    ctx.lineWidth = 2; ctx.stroke();
-    if (a.volatile) { ctx.beginPath(); ctx.arc(q.sx, q.sy, sz * 0.42, 0, TAU); ctx.strokeStyle = COLORS.volatile; ctx.stroke(); }
+    ctx.strokeStyle = '#1d1d24'; ctx.lineWidth = 1;
+    ctx.stroke();
   }
 
-  _drawBullet(ctx, b, proj, R) {
-    const q = proj(b.p); if (q.cz <= PC.front) return;
+  _drawAsteroid(ctx, a) {
+    const q = this._project(a.p); if (!q) return;
+    const sz = a.ang * this._depth(q);
+    tracePoly(ctx, a.verts, q.sx, q.sy, a.rot, true, sz);
+    strokePath(ctx, COLORS[a.kind] || COLORS.fg);
+    if (a.volatile) strokeCircle(ctx, q.sx, q.sy, sz * 0.42, COLORS.volatile);
+    // Iron shows an inner ring that fades once it is dented.
+    if (a.kind === 'iron') {
+      ctx.globalAlpha = a.hp >= 2 ? 0.7 : 0.3;
+      strokeCircle(ctx, q.sx, q.sy, sz * 0.38, COLORS.iron, 1.5);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  _drawBullet(ctx, b) {
+    const q = this._project(b.p); if (!q) return;
     const color = b.color || (b.pierce ? COLORS.pierce : b.homing ? COLORS.homing : COLORS.fg);
-    ctx.globalAlpha = 0.35; this._dot(ctx, q.sx, q.sy, this._size(b.ang, R, q.cz) * 2.2, color);
-    ctx.globalAlpha = 1; this._dot(ctx, q.sx, q.sy, this._size(b.ang, R, q.cz), color);
+    const r = b.ang * this._depth(q);
+    ctx.globalAlpha = 0.35; fillDot(ctx, q.sx, q.sy, r * 2.2, color);
+    ctx.globalAlpha = 1; fillDot(ctx, q.sx, q.sy, r, color);
   }
 
-  _drawParticle(ctx, pt, proj, R) {
-    const q = proj(pt.p); if (q.cz <= PC.front) return;
+  _drawParticle(ctx, pt) {
+    const q = this._project(pt.p); if (!q) return;
     ctx.globalAlpha = clamp(pt.life / pt.maxLife, 0, 1);
-    this._dot(ctx, q.sx, q.sy, 1.7, pt.color);
+    fillDot(ctx, q.sx, q.sy, 1.7, pt.color);
     ctx.globalAlpha = 1;
   }
 
-  _drawPowerup(ctx, p, proj, R) {
-    const q = proj(p.p); if (q.cz <= PC.front) return;
-    if (p.life < 2.5 && Math.floor(p.life * 8) % 2 === 0) return;
-    const def = POWERUPS[p.type], sz = this._size(p.ang, R, q.cz);
-    this._glow(ctx, def.color, 12);
-    ctx.strokeStyle = def.color; ctx.lineWidth = 2;
-    ctx.strokeRect(q.sx - sz, q.sy - sz, sz * 2, sz * 2);
-    ctx.fillStyle = def.color; ctx.font = `bold ${sz}px ui-monospace, monospace`;
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(def.glyph, q.sx, q.sy + 1);
-    this._noGlow(ctx);
+  _drawUfo(ctx, u) {
+    const q = this._project(u.p); if (!q) return;
+    const r = this._px(u.ang, q);
+    drawSprite(ctx, `disc|${r}`, q.sx, q.sy, 0, r + 2, r + 2, (c) => {
+      glow(c, COLORS.ufo, 10);
+      c.beginPath(); c.ellipse(0, 0, r, r * 0.6, 0, 0, TAU); strokePath(c, COLORS.ufo);
+      c.beginPath(); c.arc(0, -r * 0.2, r * 0.4, Math.PI, 0); strokePath(c, COLORS.ufo);
+    });
   }
-
-  _drawMine(ctx, m, proj, R) {
-    const q = proj(m.p); if (q.cz <= PC.front) return;
-    const r = this._size(m.ang, R, q.cz);
-    this._glow(ctx, COLORS.mine, 8);
-    ctx.strokeStyle = COLORS.mine; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(q.sx, q.sy, r, 0, TAU); ctx.stroke();
-    for (let i = 0; i < 8; i++) { const a = i / 8 * TAU; ctx.beginPath(); ctx.moveTo(q.sx + Math.cos(a) * r, q.sy + Math.sin(a) * r); ctx.lineTo(q.sx + Math.cos(a) * (r + 4), q.sy + Math.sin(a) * (r + 4)); ctx.stroke(); }
-    ctx.globalAlpha = 0.6 + 0.4 * Math.sin(m.t * 2); this._dot(ctx, q.sx, q.sy, 3, COLORS.mine); ctx.globalAlpha = 1;
-    this._noGlow(ctx);
-  }
-
-  _drawDisc(ctx, e, proj, R, color) {
-    const q = proj(e.p); if (q.cz <= PC.front) return;
-    const r = this._size(e.ang, R, q.cz);
-    this._glow(ctx, color, 10); ctx.strokeStyle = color; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.ellipse(q.sx, q.sy, r, r * 0.6, 0, 0, TAU); ctx.stroke();
-    ctx.beginPath(); ctx.arc(q.sx, q.sy - r * 0.2, r * 0.4, Math.PI, 0); ctx.stroke();
-    this._noGlow(ctx);
-  }
-
-  _drawSniper(ctx, sn, proj, R) {
-    const q = proj(sn.p); if (q.cz <= PC.front) return;
-    const r = this._size(sn.ang, R, q.cz);
-    this._glow(ctx, COLORS.sniper, 10); ctx.strokeStyle = COLORS.sniper; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(q.sx, q.sy - r); ctx.lineTo(q.sx + r, q.sy); ctx.lineTo(q.sx, q.sy + r); ctx.lineTo(q.sx - r, q.sy); ctx.closePath(); ctx.stroke();
-    ctx.beginPath(); ctx.arc(q.sx, q.sy, r * 0.5, 0, TAU); ctx.stroke();
-    this._noGlow(ctx);
-  }
-
-  _drawTriEnemy(ctx, e, proj, R, color) {
-    const q = proj(e.p); if (q.cz <= PC.front) return;
-    const r = this._size(e.ang, R, q.cz);
-    // orient toward screen velocity if available
-    let ang = 0;
-    if (V.len(e.v) > 1e-4) { const cam = cameraBasis(this.ship.p); ang = Math.atan2(-V.dot(e.v, cam.yc), V.dot(e.v, cam.xc)); }
-    this._glow(ctx, color, 8); ctx.strokeStyle = color; ctx.lineWidth = 2;
-    ctx.save(); ctx.translate(q.sx, q.sy); ctx.rotate(ang);
-    ctx.beginPath(); ctx.moveTo(r * 1.5, 0); ctx.lineTo(-r, -r); ctx.lineTo(-r * 0.4, 0); ctx.lineTo(-r, r); ctx.closePath(); ctx.stroke();
-    ctx.restore(); this._noGlow(ctx);
-  }
-
-  _drawWell(ctx, wl, proj, R) {
-    const q = proj(wl.p); if (q.cz <= PC.front) return;
-    const a = clamp(wl.life / PC.gravLife, 0, 1);
-    ctx.globalAlpha = 0.2 + 0.5 * a; this._glow(ctx, COLORS.well, 10); ctx.strokeStyle = COLORS.well; ctx.lineWidth = 2;
-    for (let i = 0; i < 3; i++) { const rr = this._size(wl.ang, R, q.cz) * (0.3 + i * 0.3) + Math.sin(wl.t * 2 + i) * 3; ctx.beginPath(); ctx.arc(q.sx, q.sy, rr, 0, TAU); ctx.stroke(); }
-    this._dot(ctx, q.sx, q.sy, 4, COLORS.well); this._noGlow(ctx); ctx.globalAlpha = 1;
-  }
-
-  _drawShip(ctx, cx, cy, R, cam) {
-    const s = this.ship;
-    if (s.invuln > 0 && Math.floor(s.invuln * 10) % 2 === 0) return;
-    const r = PC.shipAng * R * 1.1;
-    const ang = Math.atan2(-V.dot(s.h, cam.yc), V.dot(s.h, cam.xc));
-    ctx.save(); ctx.translate(cx, cy); ctx.rotate(ang);
-    if (s.thrust) {
-      this._glow(ctx, COLORS.thrust, 12); ctx.strokeStyle = COLORS.thrust; ctx.lineWidth = 2;
-      const fl = rand(0.9, 1.7);
-      ctx.beginPath(); ctx.moveTo(-r * 0.55, -r * 0.45); ctx.lineTo(-r * fl, 0); ctx.lineTo(-r * 0.55, r * 0.45); ctx.stroke();
-    }
-    this._glow(ctx, COLORS.fg, 8); ctx.strokeStyle = COLORS.fg; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(r * 1.4, 0); ctx.lineTo(-r, -r * 0.8); ctx.lineTo(-r * 0.55, 0); ctx.lineTo(-r, r * 0.8); ctx.closePath(); ctx.stroke();
-    ctx.restore();
-    if (this.g.pu.shield > 0) { this._glow(ctx, COLORS.shield, 14); ctx.strokeStyle = COLORS.shield; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(cx, cy, r * 1.9, 0, TAU); ctx.stroke(); }
-    // twin-stick aim reticle
-    if (settings.twinStick && this.g.firing && this.g.aimHasDir) {
-      const a = this.g.fireAngle, len = 34;
-      ctx.globalAlpha = 0.8; ctx.strokeStyle = COLORS.thrust; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r); ctx.lineTo(cx + Math.cos(a) * (r + len), cy + Math.sin(a) * (r + len)); ctx.stroke();
-      this._dot(ctx, cx + Math.cos(a) * (r + len), cy + Math.sin(a) * (r + len), 3, COLORS.thrust); ctx.globalAlpha = 1;
-    }
-    this._noGlow(ctx);
-  }
-
-  _dot(ctx, x, y, r, color) { ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fillStyle = color; ctx.fill(); }
 }

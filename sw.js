@@ -1,5 +1,5 @@
 // App-shell service worker: precache everything, serve cache-first => fully offline.
-const CACHE_VERSION = 'asteroids-v22';
+const CACHE_VERSION = 'asteroids-v23';
 
 const ASSETS = [
   './',
@@ -19,6 +19,7 @@ const ASSETS = [
   './src/storage.js',
   './src/settings.js',
   './src/settings-ui.js',
+  './src/dialog.js',
   './src/planet.js',
   './src/upgrades-ui.js',
   './src/gamepad.js',
@@ -26,7 +27,11 @@ const ASSETS = [
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
-    caches.open(CACHE_VERSION).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting())
+    // cache: 'reload' skips the HTTP cache, which could otherwise hand back old
+    // modules and freeze a mix of two builds into this version.
+    caches.open(CACHE_VERSION)
+      .then((c) => c.addAll(ASSETS.map((url) => new Request(url, { cache: 'reload' }))))
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -53,7 +58,8 @@ self.addEventListener('fetch', (e) => {
           }
           return res;
         })
-        .catch(() => caches.match('./index.html'));
+        // Only pages fall back to the shell; HTML is no answer for a script.
+        .catch(() => (req.mode === 'navigate' ? caches.match('./index.html') : Response.error()));
     })
   );
 });

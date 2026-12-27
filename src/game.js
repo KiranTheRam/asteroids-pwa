@@ -1,12 +1,16 @@
 // Core game: state machine, spawning, collisions, HUD, overlays.
 // Two modes: Classic (base game) and Arcade (extra enemies/power-ups/modifiers,
 // each individually toggleable via settings).
-import { CFG, COLORS, POWERUPS, TAU, rand, randInt, clamp, angleDelta } from './config.js';
+import {
+  CFG, COLORS, POWERUPS, TAU, rand, randInt, clamp, angleDelta, addCapped, compact,
+} from './config.js';
 import {
   Ship, Asteroid, Bullet, Ufo, Particle, PowerUp,
   Hunter, Mine, Sniper, GravityWell,
 } from './entities.js';
-import { Shake, glow, noGlow } from './render.js';
+import {
+  Shake, glow, glowText, drawSprite, drawReticle, setSpriteZoom, strokePath,
+} from './render.js';
 import { sfx } from './audio.js';
 import { settings } from './settings.js';
 import { PlanetField } from './planet.js';
@@ -22,7 +26,6 @@ export class Game {
     this.state = STATE.TITLE;
     this.high = getHighScore();
     this._resetField();
-    this.titleSpin = 0;
   }
 
   _resetField() {
@@ -53,6 +56,7 @@ export class Game {
     this.aimHasDir = false;  // twin-stick: right pad dragged far enough to aim
     this.steer = { active: false, angle: 0, thrust: 0 };
     this.waveBanner = 0;
+    this.overTime = 0;       // seconds since the run ended
     this.noAsteroidTimer = 0;
     this.comboCount = 0;
     this.comboTimer = 0;
@@ -116,6 +120,25 @@ export class Game {
     this._startWave(1);
   }
 
+  // The visible field changed size (rotation, FOV, controls shown/hidden). Keep
+  // everything at the same relative spot so nothing is stranded off-screen.
+  resizeWorld(w, h) {
+    const world = this.world;
+    if (world.w === w && world.h === h) return;
+    const sx = w / world.w, sy = h / world.h;
+    world.w = w; world.h = h;
+    for (const list of [this.asteroids, this.bullets, this.ufos, this.hunters, this.mines,
+      this.snipers, this.wells, this.powerups, this.particles, this.ship ? [this.ship] : []]) {
+      for (const e of list) { e.x *= sx; e.y *= sy; }
+    }
+  }
+
+  // Armored Entry. Collisions are ignored while blinking, so the shield has to
+  // outlast the blink by its full advertised time.
+  grantStartShield(invuln) {
+    if ((this.rl?.upgrades?.startShield || 0) >= 1) this.pu.shield = invuln + CFG.startShieldTime;
+  }
+
   // Shared damage hook used by Planet mode. Returns true if the run ended.
   planetDamage() {
     this.shake.add(16);
@@ -136,7 +159,7 @@ export class Game {
   _spawnShip() {
     this.ship = new Ship(this.world.w / 2, this.world.h / 2);
     this.ship.maxSpeed = this.rlShipSpeed;
-    if ((this.rl?.upgrades?.startShield || 0) >= 1) this.pu.shield = 3;
+    this.grantStartShield(this.ship.invuln);
   }
 
   _startWave(n) {
@@ -148,10 +171,22 @@ export class Game {
     sfx.wave();
   }
 
+  // A point just off a random edge, away from the ship. Distance is measured
+  // across the wrap seam too: the far edge is right next door.
   _edgePos() {
-    const { w, h } = this.world;
-    if (Math.random() < 0.5) return { x: Math.random() < 0.5 ? -40 : w + 40, y: rand(0, h) };
-    return { x: rand(0, w), y: Math.random() < 0.5 ? -40 : h + 40 };
+    const { w, h } = this.world, s = this.ship;
+    let best = null, bestD = -1;
+    for (let i = 0; i < 12; i++) {
+      const p = Math.random() < 0.5
+        ? { x: Math.random() < 0.5 ? -40 : w + 40, y: rand(0, h) }
+        : { x: rand(0, w), y: Math.random() < 0.5 ? -40 : h + 40 };
+      if (!s) return p;
+      const dx = Math.abs(p.x - s.x), dy = Math.abs(p.y - s.y);
+      const d = Math.hypot(Math.min(dx, w + 80 - dx), Math.min(dy, h + 80 - dy));
+      if (d >= CFG.spawnClear) return p;
+      if (d > bestD) { bestD = d; best = p; }
+    }
+    return best;
   }
 
   _spawnAsteroidEdge() {
@@ -179,6 +214,8 @@ export class Game {
 
   // ---- tap routing from menus ----
   tap() {
+    // Ignore taps right after dying: they were meant for the fire button.
+    if (this.state === STATE.OVER && this.overTime < CFG.restartDelay) return;
     if (this.state === STATE.TITLE || this.state === STATE.OVER) this.newGame();
     else if (this.state === STATE.PAUSED) this.state = STATE.PLAYING;
   }
@@ -191,18 +228,13 @@ export class Game {
   // ---------------- update ----------------
   update(dt) {
     this.shake.update(dt);
-    this.titleSpin += dt * 0.3;
-
-    if (this.planetMode) {
-      this.pf.updateParticles(dt);
-      if (this.state === STATE.PLAYING) this.pf.update(dt);
-      return;
-    }
-
-    for (const p of this.particles) p.update(dt);
-    this.particles = this.particles.filter((p) => !p.dead);
-
+    if (this.state === STATE.OVER) this.overTime += dt;
     if (this.state !== STATE.PLAYING) return;
+    if (this.planetMode) { this.pf.update(dt); return; }
+
+    const drag = Math.pow(0.2, dt);
+    for (const p of this.particles) p.update(dt, drag);
+    compact(this.particles, (p) => p.dead);
 
     if (this.waveBanner > 0) this.waveBanner -= dt;
 
@@ -256,7 +288,7 @@ export class Game {
 
     this._collisions();
 
-    this._advanceWaveIfClear(dt);
+    if (this.state === STATE.PLAYING) this._advanceWaveIfClear(hdt);
   }
 
   _advanceWaveIfClear(dt) {
@@ -356,21 +388,20 @@ export class Game {
     this.wells = this.wells.filter((wl) => !wl.dead);
   }
 
+  // Drifting hazards have no friction, so cap what a well can add to them.
   _applyGravity(dt) {
     for (const wl of this.wells) {
-      const pull = (e) => {
+      const pull = (e, cap) => {
         const dx = wl.x - e.x, dy = wl.y - e.y;
-        const d2 = dx * dx + dy * dy;
-        const d = Math.sqrt(d2) || 1;
+        const d = Math.hypot(dx, dy) || 1;
         if (d > wl.radius) return;
-        const f = CFG.gravityForce / Math.max(d2, 400);
-        e.vx += (dx / d) * f * dt;
-        e.vy += (dy / d) * f * dt;
+        const f = CFG.gravityForce * (1 - d / wl.radius) * dt;
+        addCapped(e, (dx / d) * f, (dy / d) * f, cap);
       };
-      if (this.ship) pull(this.ship);
-      for (const a of this.asteroids) pull(a);
-      for (const h of this.hunters) pull(h);
-      for (const m of this.mines) pull(m);
+      if (this.ship) pull(this.ship, Infinity);
+      for (const a of this.asteroids) pull(a, CFG.astTiers[a.tier].speed * 2.5);
+      for (const h of this.hunters) pull(h, CFG.hunterMaxSpeed);
+      for (const m of this.mines) pull(m, CFG.mineDrift * 4);
     }
   }
 
@@ -422,7 +453,7 @@ export class Game {
   }
 
   _burst(x, y, n, color, speed, size = 1) {
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < n && this.particles.length < CFG.maxParticles; i++) {
       const a = rand(0, TAU);
       const sp = rand(speed * 0.4, speed);
       this.particles.push(new Particle(
@@ -442,6 +473,16 @@ export class Game {
     }
   }
 
+  // Register a player bullet's hit on a target; false if this shot already hit
+  // it. A piercing shot overlaps its target for several steps, and without this
+  // a single shot would chew through every hit point.
+  _strike(b, target) {
+    if (!b.pierce) { b.life = 0; return true; }
+    if (b.struck?.has(target)) return false;
+    if (target.hp > 1) (b.struck ??= new Set()).add(target);
+    return true;
+  }
+
   _collisions() {
     const hit = (a, b, pad = 0) => Math.hypot(a.x - b.x, a.y - b.y) < a.radius + b.radius + pad;
 
@@ -451,8 +492,7 @@ export class Game {
       const n = this.asteroids.length;
       for (let i = 0; i < n; i++) {
         const a = this.asteroids[i];
-        if (!a._dead && hit(b, a)) {
-          if (!b.pierce) b.life = 0;
+        if (!a._dead && hit(b, a) && this._strike(b, a)) {
           this._destroyAsteroid(a);
           if (b.dead) break;
         }
@@ -488,8 +528,7 @@ export class Game {
         }
       }
       for (const sn of this.snipers) {
-        if (!sn.dead && !b.dead && hit(b, sn)) {
-          if (!b.pierce) b.life = 0;
+        if (!sn.dead && !b.dead && hit(b, sn) && this._strike(b, sn)) {
           sn.hp--;
           this._burst(sn.x, sn.y, 6, COLORS.sniper, 140);
           if (sn.hp <= 0) {
@@ -737,7 +776,10 @@ export class Game {
 
   // ---------------- render ----------------
   renderWorld(ctx, zoom, play) {
+    // The title and game-over screens paint over the whole field.
+    if (this.state === STATE.TITLE || this.state === STATE.OVER) return;
     if (this.planetMode) { this.pf.render(ctx, play, this.shake); return; }
+    setSpriteZoom(zoom);
     ctx.save();
     ctx.beginPath();
     ctx.rect(play.x, play.y, play.w, play.h);
@@ -756,26 +798,15 @@ export class Game {
     for (const p of this.powerups) p.draw(ctx);
     if (this.ship) this.ship.draw(ctx, this.pu.shield > 0);
 
-    // twin-stick aim reticle: shows where shots are going
-    if (settings.twinStick && this.ship && this.firing) {
-      const s = this.ship, a = this.fireAngle, len = 34;
-      ctx.globalAlpha = 0.8;
-      ctx.strokeStyle = COLORS.thrust;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(s.x + Math.cos(a) * s.radius, s.y + Math.sin(a) * s.radius);
-      ctx.lineTo(s.x + Math.cos(a) * (s.radius + len), s.y + Math.sin(a) * (s.radius + len));
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(s.x + Math.cos(a) * (s.radius + len), s.y + Math.sin(a) * (s.radius + len), 3, 0, TAU);
-      ctx.fillStyle = COLORS.thrust; ctx.fill();
-      ctx.globalAlpha = 1;
+    if ((settings.twinStick || this.aimHasDir) && this.ship && this.firing) {
+      drawReticle(ctx, this.ship.x, this.ship.y, this.ship.radius, this.fireAngle);
     }
 
     ctx.restore();
   }
 
   renderHud(ctx, screen, play, view) {
+    setSpriteZoom(1);
     const w = screen.w;
     const pad = 18 + view.top;
     ctx.textBaseline = 'top';
@@ -802,9 +833,7 @@ export class Game {
     ctx.fillStyle = COLORS.dim;
     ctx.font = '600 13px ui-monospace, monospace';
     ctx.fillText('WAVE ' + this.wave, rx, pad + 30);
-    glow(ctx, COLORS.fg, 4);
     for (let i = 0; i < this.lives; i++) this._lifeGlyph(ctx, rx - i * 22 - 8, pad + 10);
-    noGlow(ctx);
 
     // active power-up pips
     let pi = 0;
@@ -832,25 +861,15 @@ export class Game {
 
   _lifeGlyph(ctx, x, y) {
     const r = 8;
-    ctx.beginPath();
-    ctx.moveTo(x, y - r);
-    ctx.lineTo(x - r * 0.7, y + r * 0.7);
-    ctx.lineTo(x + r * 0.7, y + r * 0.7);
-    ctx.closePath();
-    ctx.strokeStyle = COLORS.fg;
-    ctx.lineWidth = 2;
-    ctx.lineJoin = 'round';
-    ctx.stroke();
-  }
-
-  _title(ctx, x, y, text, size, color = COLORS.fg, glowAmt = 6) {
-    glow(ctx, color, glowAmt);
-    ctx.fillStyle = color;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.font = `700 ${size}px ui-monospace, monospace`;
-    ctx.fillText(text, x, y);
-    noGlow(ctx);
+    drawSprite(ctx, 'life', x, y, 0, r, r, (c) => {
+      glow(c, COLORS.fg, 4);
+      c.beginPath();
+      c.moveTo(0, -r);
+      c.lineTo(-r * 0.7, r * 0.7);
+      c.lineTo(r * 0.7, r * 0.7);
+      c.closePath();
+      strokePath(c, COLORS.fg);
+    });
   }
 
   _ensureStars(w, h) {
@@ -884,6 +903,7 @@ export class Game {
 
   renderOverlay(ctx, screen) {
     if (this.state === STATE.PLAYING) return;
+    setSpriteZoom(1);
     const w = screen.w, h = screen.h;
     if (this.state === STATE.PAUSED) {
       // keep the frozen board faintly visible behind the pause text
@@ -891,10 +911,13 @@ export class Game {
       ctx.fillRect(0, 0, w, h);
     } else {
       // TITLE / OVER: a clean space backdrop instead of frozen gameplay
-      const bg = ctx.createLinearGradient(0, 0, 0, h);
-      bg.addColorStop(0, '#06070b');
-      bg.addColorStop(1, '#0a0b12');
-      ctx.fillStyle = bg;
+      if (this._bgH !== h) {
+        this._bgH = h;
+        this._bg = ctx.createLinearGradient(0, 0, 0, h);
+        this._bg.addColorStop(0, '#06070b');
+        this._bg.addColorStop(1, '#0a0b12');
+      }
+      ctx.fillStyle = this._bg;
       ctx.fillRect(0, 0, w, h);
       this._drawStarfield(ctx, w, h);
     }
@@ -903,10 +926,11 @@ export class Game {
     const modeTag = settings.planet ? 'PLANET MODE' : settings.arcade ? 'ARCADE MODE' : 'CLASSIC MODE';
 
     if (this.state === STATE.TITLE) {
-      this._title(ctx, cx, cy - big, 'ASTEROIDS', big, COLORS.fg, 10);
+      glowText(ctx, 'ASTEROIDS', cx, cy - big, big, COLORS.fg, 10);
       ctx.fillStyle = settings.planet ? COLORS.well : settings.arcade ? COLORS.spread : COLORS.dim;
       ctx.font = '700 13px ui-monospace, monospace';
       ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
       ctx.fillText(modeTag, cx, cy - big + big * 0.62);
       this._pulseHint(ctx, cx, cy + 6, 'TAP TO START');
       ctx.fillStyle = COLORS.dim;
@@ -915,12 +939,13 @@ export class Game {
         ? 'left pad steers · right pad aims & fires'
         : 'left pad steers · right toggles autofire';
       ctx.fillText(ctrl, cx, cy + 44);
-      ctx.fillText('gear → settings  ·  ⬡ UPGRADES for permanent perks', cx, cy + 66);
+      ctx.fillText('star: upgrades  ·  gear: settings', cx, cy + 66);
     } else if (this.state === STATE.OVER) {
-      this._title(ctx, cx, cy - big * 0.9, 'GAME OVER', big * 0.8, COLORS.ufo, 12);
+      glowText(ctx, 'GAME OVER', cx, cy - big * 0.9, big * 0.8, COLORS.ufo, 12);
       ctx.fillStyle = COLORS.fg;
       ctx.font = '700 28px ui-monospace, monospace';
       ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
       ctx.fillText('SCORE ' + this.score, cx, cy + 4);
       ctx.fillStyle = this.newHigh ? COLORS.rapid : COLORS.dim;
       ctx.font = '600 15px ui-monospace, monospace';
@@ -930,26 +955,19 @@ export class Game {
         ctx.font = '600 14px ui-monospace, monospace';
         ctx.fillText('+' + this.mineralsEarned + ' minerals', cx, cy + 58);
       }
-      this._pulseHint(ctx, cx, cy + 86, 'TAP TO PLAY AGAIN');
+      if (this.overTime >= CFG.restartDelay) this._pulseHint(ctx, cx, cy + 86, 'TAP TO PLAY AGAIN');
       ctx.fillStyle = COLORS.dim;
       ctx.font = '600 13px ui-monospace, monospace';
-      ctx.fillText('⬡ tap UPGRADES to spend minerals', cx, cy + 118);
+      ctx.fillText('tap the star to spend minerals', cx, cy + 118);
     } else if (this.state === STATE.PAUSED) {
-      this._title(ctx, cx, cy - 20, 'PAUSED', big * 0.7, COLORS.fg, 8);
+      glowText(ctx, 'PAUSED', cx, cy - 20, big * 0.7, COLORS.fg, 8);
       this._pulseHint(ctx, cx, cy + 36, 'TAP TO RESUME');
     }
   }
 
   _pulseHint(ctx, x, y, text) {
-    const a = 0.55 + 0.45 * Math.sin(performance.now() / 320);
-    ctx.globalAlpha = a;
-    ctx.fillStyle = COLORS.thrust;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.font = '700 18px ui-monospace, monospace';
-    glow(ctx, COLORS.thrust, 10);
-    ctx.fillText(text, x, y);
-    noGlow(ctx);
+    ctx.globalAlpha = 0.55 + 0.45 * Math.sin(performance.now() / 320);
+    glowText(ctx, text, x, y, 18, COLORS.thrust, 10);
     ctx.globalAlpha = 1;
   }
 }

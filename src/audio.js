@@ -8,6 +8,8 @@ let muted = isMuted();
 let noiseBuf = null;
 let silentBuf = null;
 let primed = false;
+let lastUnlock = -Infinity;
+const lastPlayed = {}; // effect -> time, for merging simultaneous hits
 
 function ensure() {
   if (ctx) return;
@@ -30,12 +32,13 @@ function ensure() {
   silentBuf = ctx.createBuffer(1, 1, 22050); // for the iOS unlock trick
 }
 
-// Must be called from a user gesture. Safe to call on every pointerdown:
-// resume() is a no-op once running, and the priming buffer plays only once.
+// Must be called from a user gesture. Safe to call on every press: resume() is
+// skipped once running, and the priming buffer plays only once.
 export function unlock() {
   ensure();
   if (!ctx) return;
-  if (ctx.state !== 'running') ctx.resume();
+  lastUnlock = performance.now();
+  if (ctx.state !== 'running') ctx.resume().catch(() => { /* retried on the next press */ });
   if (!primed) {
     try {
       const s = ctx.createBufferSource();
@@ -58,8 +61,24 @@ export function getMuted() {
   return muted;
 }
 
+// Whether to schedule a sound now. While the context is suspended its clock is
+// frozen, so everything scheduled would pile up and blast out together on
+// resume; only allow it when a resume is already on its way.
+function audible() {
+  return ctx && !muted && (ctx.state === 'running' || performance.now() - lastUnlock < 400);
+}
+
+// True at most once per `ms`, so a chain blast doesn't stack dozens of
+// identical noise bursts into one clipped, CPU-hungry pop.
+function throttled(name, ms) {
+  const now = performance.now();
+  if (now - (lastPlayed[name] ?? -Infinity) < ms) return true;
+  lastPlayed[name] = now;
+  return false;
+}
+
 function tone({ type = 'sine', f0, f1, dur, gain = 0.3, delay = 0 }) {
-  if (!ctx || muted) return;
+  if (!audible()) return;
   const t = ctx.currentTime + delay;
   const osc = ctx.createOscillator();
   const g = ctx.createGain();
@@ -75,7 +94,7 @@ function tone({ type = 'sine', f0, f1, dur, gain = 0.3, delay = 0 }) {
 }
 
 function noise({ dur, gain = 0.4, lp0 = 1800, lp1 = 200 }) {
-  if (!ctx || muted) return;
+  if (!audible()) return;
   const t = ctx.currentTime;
   const src = ctx.createBufferSource();
   src.buffer = noiseBuf;
@@ -101,7 +120,7 @@ export const sfx = {
     noise({ dur: 0.12, gain: 0.06, lp0: 600, lp1: 300 });
   },
   explode(size = 1) {
-    if (!settings.sndExplode) return;
+    if (!settings.sndExplode || throttled('explode', 35)) return;
     noise({ dur: 0.25 + size * 0.18, gain: 0.45, lp0: 1200 + size * 600, lp1: 120 });
     tone({ type: 'sawtooth', f0: 140 - size * 20, f1: 40, dur: 0.3, gain: 0.12 });
   },

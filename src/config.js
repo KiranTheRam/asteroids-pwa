@@ -48,7 +48,7 @@ export const POWERUPS = {
 
 export const CFG = {
   // physics
-  step: 1 / 120,            // fixed physics timestep (s)
+  step: 1 / 120,            // longest physics step (s); frames are split to fit
   maxFrame: 0.25,           // clamp huge frame gaps (s)
 
   // ship
@@ -58,6 +58,7 @@ export const CFG = {
   shipFriction: 0.6,        // per-second velocity damping factor
   turnLerp: 14,             // how fast ship rotates toward aim
   respawnInvuln: 2.5,       // seconds of blink-invulnerability
+  startShieldTime: 3,       // Armored Entry: shield seconds after invulnerability ends
 
   // bullets
   bulletSpeed: 620,
@@ -74,7 +75,6 @@ export const CFG = {
     { radius: 18, speed: 115, score: 100 },
   ],
   astBaseCount: 4,          // wave 1 large asteroids
-  astWrapPad: 64,
   flatWaveStragglerGrace: 0.75, // max dead air in flat mode before advancing
   waveStragglerGrace: 3,    // planet mode: grace for backside/non-visible rocks
 
@@ -93,8 +93,13 @@ export const CFG = {
   powerupRadius: 16,
 
   // juice
+  maxParticles: 400,        // chain blasts would otherwise spawn thousands
   shakeDecay: 4.5,
   glow: 8,                  // shadowBlur in px
+
+  // flow
+  restartDelay: 0.8,        // s after game over before a tap restarts
+  spawnClear: 190,          // px kept clear around the ship when hazards enter
 
   // input
   tapMoveThreshold: 14,     // px movement under which a touch counts as a tap
@@ -136,7 +141,7 @@ export const CFG = {
   explosiveRadius: 130, // chain blast radius
   gravityEvery: [16, 30],
   gravityRadius: 180,
-  gravityForce: 14000,
+  gravityForce: 300,    // px/s^2 at the centre, fading to 0 at the rim (ship thrust is 520)
   gravityLife: 9,
   slowFactor: 0.4,      // time-scale for hazards while Time-slow is active
   homingTurn: 4.0,      // rad/s steering of homing bullets
@@ -149,12 +154,26 @@ export const CFG = {
   iceShardScore: 10,
 };
 
+// Velocity with a well's pull (dvx, dvy) added, never pushed past `cap` by it.
+export function addCapped(e, dvx, dvy, cap) {
+  const limit = Math.max(Math.hypot(e.vx, e.vy), cap);
+  e.vx += dvx; e.vy += dvy;
+  const sp = Math.hypot(e.vx, e.vy);
+  if (sp > limit) { e.vx *= limit / sp; e.vy *= limit / sp; }
+}
+
+// Drop finished items from an array in place (no per-frame garbage).
+export function compact(list, isDone) {
+  let n = 0;
+  for (let i = 0; i < list.length; i++) if (!isDone(list[i])) list[n++] = list[i];
+  list.length = n;
+}
+
 // ---- small math utils ----
 export const TAU = Math.PI * 2;
 export const rand = (a, b) => a + Math.random() * (b - a);
 export const randInt = (a, b) => Math.floor(rand(a, b + 1));
 export const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
-export const lerp = (a, b, t) => a + (b - a) * t;
 
 // shortest signed angle from a to b
 export function angleDelta(a, b) {

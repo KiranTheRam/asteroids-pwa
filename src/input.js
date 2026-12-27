@@ -1,6 +1,6 @@
 // Zone-based touch input for the control deck:
 //   left deck zone  -> fixed thumbstick (turn + thrust)
-//   right deck zone -> fire (tap = shot, hold = autofire)
+//   right deck zone -> fire (tap toggles autofire) or, twin-stick, aim + fire
 //   anywhere        -> counts as a menu tap when not playing
 // Works with mouse too for desktop testing. `layout` is a live object owned by main.
 import { CFG, clamp } from './config.js';
@@ -57,6 +57,9 @@ export class Input {
       }
     }
     this.pointers.set(e.pointerId, { x, y, role, ax, ay });
+    // Keep receiving this pointer if it leaves the window, or a mouse released
+    // outside it would leave the stick held down.
+    try { this.canvas.setPointerCapture(e.pointerId); } catch { /* already gone */ }
   }
 
   _move(e) {
@@ -71,7 +74,7 @@ export class Input {
     this.pointers.delete(e.pointerId);
   }
 
-  update(dt) {
+  update() {
     this.fireActive = false;
     let steerP = null, aimP = null;
     for (const p of this.pointers.values()) {
