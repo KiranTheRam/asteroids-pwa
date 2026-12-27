@@ -4,7 +4,7 @@ import { CFG, COLORS, clamp, TAU } from './config.js';
 import { Game, STATE } from './game.js';
 import { Input } from './input.js';
 import {
-  CTX_OPTS, setPixelRatio, setSpriteZoom, drawSprite, glow, glowStroke, strokePath, strokeCircle, fillDot,
+  setPixelRatio, setSpriteZoom, drawSprite, glow, glowStroke, strokePath, strokeCircle, fillDot,
 } from './render.js';
 import { unlock, toggleMute, getMuted } from './audio.js';
 import { settings } from './settings.js';
@@ -12,9 +12,12 @@ import { initSettingsUI, openSettings } from './settings-ui.js';
 import { initUpgradesUI, openUpgrades } from './upgrades-ui.js';
 import { isDialogOpen, padNavigate } from './dialog.js';
 import { GamepadInput } from './gamepad.js';
+import { planetGL } from './planet-gl.js';
+import { drawActions } from './planet-hud.js';
 
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d', CTX_OPTS);
+const ctx = canvas.getContext('2d');
+const planetCanvas = document.getElementById('planet');
 
 const world = { w: window.innerWidth, h: window.innerHeight }; // virtual gameplay field
 const screen = { w: window.innerWidth, h: window.innerHeight }; // canvas in CSS px
@@ -30,6 +33,9 @@ const layout = {
   steer: { cx: 0, cy: 0, r: 0, zone: { x: 0, y: 0, w: 0, h: 0 } },
   fire: { cx: 0, cy: 0, r: 0, zone: { x: 0, y: 0, w: 0, h: 0 } },
   center: { cx: 0, pauseY: 0, muteY: 0 },
+  twinStick: false, // right pad aims (always so in Planet mode)
+  // Planet mode's extra buttons: centre + radius
+  actions: { boost: { x: 0, y: 0, r: 0 }, weapon: { x: 0, y: 0, r: 0 }, bomb: { x: 0, y: 0, r: 0 } },
 };
 
 let controllerConnected = false;
@@ -88,6 +94,9 @@ function resize() {
     layout.play.h = h - view.top - view.bottom;
   }
 
+  const place = (b, x, y, r) => { b.x = x; b.y = y; b.r = r; };
+  const { boost, weapon, bomb } = layout.actions;
+
   const emptyZone = { x: -1, y: -1, w: 0, h: 0 };
   if (!layout.controlsVisible) {
     layout.deckTop = h - view.bottom;
@@ -96,6 +105,9 @@ function resize() {
     layout.center.cx = w / 2;
     layout.center.pauseY = -100;
     layout.center.muteY = -100;
+    // read-outs only: a controller has buttons for these
+    const y = h - view.bottom - 44;
+    place(boost, w / 2 - 66, y, 21); place(weapon, w / 2, y, 21); place(bomb, w / 2 + 66, y, 21);
     return;
   }
 
@@ -128,6 +140,9 @@ function resize() {
     layout.center.cx = w / 2;
     layout.center.pauseY = h - view.bottom - margin - 58;
     layout.center.muteY = h - view.bottom - margin - 18;
+    // beside the pads, a short thumb slide away
+    const inL = steerLeft ? 1 : -1, sx = layout.steer.cx + inL * (r + 42), fx = layout.fire.cx - inL * (r + 42);
+    place(boost, sx, cy + r * 0.45, 26); place(weapon, fx, cy + r * 0.55, 26); place(bomb, fx, cy - r * 0.45, 26);
     return;
   }
 
@@ -156,6 +171,10 @@ function resize() {
   layout.center.cx = w / 2;
   layout.center.pauseY = layout.deckTop + deckUsable * 0.34;
   layout.center.muteY = layout.deckTop + deckUsable * 0.66;
+  const br = clamp(deckUsable * 0.12, 17, 25);
+  place(boost, w / 2, layout.deckTop + deckUsable * 0.14, br);
+  place(weapon, w / 2, layout.deckTop + deckUsable * 0.45, br);
+  place(bomb, w / 2, layout.deckTop + deckUsable * 0.76, br);
 }
 window.addEventListener('resize', resize);
 window.addEventListener('orientationchange', resize);
@@ -177,10 +196,14 @@ for (const type of ['pointerdown', 'pointerup', 'keydown']) window.addEventListe
 // UI buttons: pause + mute live in the deck's centre column.
 const BTN = 44;
 const offscreenRect = () => ({ x: -100, y: -100, w: 0, h: 0 });
+// In Planet mode the centre column holds weapons, so pause moves to the corner
+// (exactly where the settings gear appears once paused).
+const cornerRect = () => ({ x: screen.w - view.right - 14 - BTN, y: view.top + 14, w: BTN, h: BTN });
 const pauseRect = () => layout.controlsVisible
-  ? ({ x: layout.center.cx - BTN / 2, y: layout.center.pauseY - BTN / 2, w: BTN, h: BTN })
+  ? game.planetMode ? cornerRect() : ({ x: layout.center.cx - BTN / 2, y: layout.center.pauseY - BTN / 2, w: BTN, h: BTN })
   : offscreenRect();
-const muteRect = () => layout.controlsVisible
+const muteShown = () => !game.planetMode || game.state === STATE.PAUSED;
+const muteRect = () => layout.controlsVisible && muteShown()
   ? ({ x: layout.center.cx - BTN / 2, y: layout.center.muteY - BTN / 2, w: BTN, h: BTN })
   : offscreenRect();
 
@@ -194,6 +217,15 @@ input.addButton(pauseRect, () => {
   if (game.state === STATE.PLAYING || game.state === STATE.PAUSED) game.togglePause();
 });
 input.addButton(muteRect, () => { unlock(); muted = toggleMute(); });
+
+const actionRect = (name) => () => {
+  const b = layout.actions[name], r = b.r + 5;
+  return layout.controlsVisible && game.planetMode && game.state === STATE.PLAYING
+    ? { x: b.x - r, y: b.y - r, w: r * 2, h: r * 2 } : offscreenRect();
+};
+input.addButton(actionRect('boost'), () => game.pf.boost());
+input.addButton(actionRect('weapon'), () => game.pf.nextWeapon());
+input.addButton(actionRect('bomb'), () => game.pf.bomb());
 
 // Auto-pause when tab/app is hidden.
 document.addEventListener('visibilitychange', () => {
@@ -241,10 +273,11 @@ function frame(now) {
 
   const playing = game.state === STATE.PLAYING;
   document.body.classList.toggle('playing', playing);
+  layout.twinStick = settings.twinStick || game.planetMode;
 
   if (playing) {
     game.steer = input.steer;
-    if (settings.twinStick) {
+    if (layout.twinStick) {
       // right stick: fire while touched, in its aimed direction
       input.consumeFireToggles();
       game.firing = input.aim.active;
@@ -264,8 +297,14 @@ function frame(now) {
     if (gp) {
       if (gp.lmag > 0) game.steer = { active: true, angle: Math.atan2(gp.ly, gp.lx), thrust: Math.min(1, gp.lmag) };
       if (gp.rmag > 0) { game.firing = true; game.aimHasDir = true; game.fireAngle = Math.atan2(gp.ry, gp.rx); }
-      else if (gp.fire) { game.firing = true; game.aimHasDir = false; if (game.ship) game.fireAngle = game.ship.angle; }
+      else if (game.planetMode ? gp.planet.fire : gp.fire) { game.firing = true; game.aimHasDir = false; if (game.ship) game.fireAngle = game.ship.angle; }
       if (gp.startEdge) game.togglePause();
+    }
+    if (game.planetMode) {
+      const swap = gp?.planet.swap || (input.consumeDoubleTap('aim') ? 1 : 0);
+      if (swap) game.pf.nextWeapon(swap);
+      if (gp?.planet.boost || input.consumeDoubleTap('steer')) game.pf.boost();
+      if (gp?.planet.bomb) game.pf.bomb();
     }
   } else if (isDialogOpen()) {
     input.consumeFireToggles(); input.consumeMenuTap();
@@ -292,10 +331,16 @@ function frame(now) {
   lastDraw = now;
 
   // ---- draw ----
+  // The planet is drawn by WebGL on its own canvas underneath, so leave a hole
+  // for it. Menus show it full-screen; in play it stays inside the play area.
+  const planet = game.showsPlanet, inGameView = inGame ? layout.play : { x: 0, y: 0, w: screen.w, h: screen.h };
+  planetCanvas.style.display = planet ? 'block' : 'none';
+  if (planet) planetGL().resize(screen.w, screen.h, canvas.width / screen.w);
   ctx.fillStyle = COLORS.bg;
   ctx.fillRect(0, 0, screen.w, screen.h);
+  if (planet) ctx.clearRect(inGameView.x, inGameView.y, inGameView.w, inGameView.h);
 
-  game.renderWorld(ctx, zoom, layout.play);
+  game.renderWorld(ctx, zoom, inGameView);
   // HUD only while playing/paused — on title & game-over it's zeros/redundant
   // and clutters the clean start screen (the overlay shows score there).
   if (inGame) game.renderHud(ctx, screen, layout.play, view);
@@ -303,6 +348,7 @@ function frame(now) {
   if (playing) drawShipIndicator(zoom); // flat modes only: planet has no game.ship
 
   if (inGame && layout.controlsVisible) drawDeck(playing);
+  if (playing && game.planetMode) drawActions(ctx, game.pf, layout.actions, !layout.controlsVisible);
 
   game.renderOverlay(ctx, screen);
   if (!playing && controllerConnected && !isDialogOpen()) drawControllerHint();
@@ -350,7 +396,7 @@ function drawDeck(playing) {
   }
 
   const f = layout.fire;
-  if (settings.twinStick) {
+  if (layout.twinStick) {
     // right pad is an aim stick (mirrors the steer pad)
     drawPad('AIM', f);
     if (playing && settings.indicator && input.aim.active) drawThumb(input.aim, f.r, 1);
@@ -371,8 +417,8 @@ function drawDeck(playing) {
     ctx.globalAlpha = 1;
   }
 
-  drawIcon(game.state === STATE.PAUSED ? 'play' : 'pause', pauseRect());
-  drawIcon(muted ? 'muted' : 'sound', muteRect());
+  if (playing || !game.planetMode) drawIcon(playing ? 'pause' : 'play', pauseRect());
+  if (muteShown()) drawIcon(muted ? 'muted' : 'sound', muteRect());
 }
 
 // Static base ring + centre dot.

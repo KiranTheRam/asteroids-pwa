@@ -1,5 +1,5 @@
 // App-shell service worker: precache everything, serve cache-first => fully offline.
-const CACHE_VERSION = 'asteroids-v23';
+const CACHE_VERSION = 'asteroids-v24';
 
 const ASSETS = [
   './',
@@ -21,6 +21,10 @@ const ASSETS = [
   './src/settings-ui.js',
   './src/dialog.js',
   './src/planet.js',
+  './src/planet-gl.js',
+  './src/planet-hud.js',
+  './src/planet-mesh.js',
+  './src/sphere.js',
   './src/upgrades-ui.js',
   './src/gamepad.js',
 ];

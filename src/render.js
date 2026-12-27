@@ -8,9 +8,6 @@
 import { COLORS, CFG, TAU } from './config.js';
 import { settings } from './settings.js';
 
-// The canvas is always fully painted, so let the compositor skip blending it.
-export const CTX_OPTS = { alpha: false };
-
 // ---------------- sprite cache ----------------
 const BLEED = 28;       // device px of padding so the blur is never clipped
 const layers = new Map(); // scale -> Map(key -> { c, hw, hh })

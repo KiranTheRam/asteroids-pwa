@@ -4,7 +4,8 @@
 //   anywhere        -> counts as a menu tap when not playing
 // Works with mouse too for desktop testing. `layout` is a live object owned by main.
 import { CFG, clamp } from './config.js';
-import { settings } from './settings.js';
+
+const DOUBLE_TAP_MS = 280;
 
 export class Input {
   constructor(canvas, layout) {
@@ -15,6 +16,8 @@ export class Input {
 
     this.fireToggleQueue = 0;  // fire-pad taps since last consume (each flips autofire)
     this.menuTaps = 0;         // taps used to advance menus
+    this.doubleTaps = new Set(); // pads double-tapped since last consume
+    this.lastDown = {};        // pad role -> time of its last press
     this.fireActive = false;   // a finger is down in the fire zone (for press feedback)
     // ox/oy = stick centre, x/y = current finger (screen/canvas px)
     this.steer = { active: false, angle: 0, thrust: 0, ox: 0, oy: 0, x: 0, y: 0 };
@@ -49,13 +52,17 @@ export class Input {
     if (this._inRect(x, y, L.steer.zone)) {
       role = 'steer'; ax = L.steer.cx; ay = L.steer.cy; // fixed-centre stick
     } else if (this._inRect(x, y, L.fire.zone)) {
-      if (settings.twinStick) {
+      if (L.twinStick) {
         role = 'aim'; ax = L.fire.cx; ay = L.fire.cy; // fixed-centre aim stick
       } else {
         role = 'fire';
         this.fireToggleQueue++; // each press toggles autofire on/off
       }
     }
+    if (e.timeStamp - (this.lastDown[role] ?? -Infinity) < DOUBLE_TAP_MS) {
+      this.doubleTaps.add(role);
+      this.lastDown[role] = -Infinity; // a third tap starts over
+    } else this.lastDown[role] = e.timeStamp;
     this.pointers.set(e.pointerId, { x, y, role, ax, ay });
     // Keep receiving this pointer if it leaves the window, or a mouse released
     // outside it would leave the stick held down.
@@ -111,12 +118,14 @@ export class Input {
   }
 
   consumeFireToggles() { const n = this.fireToggleQueue; this.fireToggleQueue = 0; return n; }
+  consumeDoubleTap(role) { return this.doubleTaps.delete(role); }
   consumeMenuTap() { const n = this.menuTaps; this.menuTaps = 0; return n; }
 
   reset() {
     this.pointers.clear();
     this.fireToggleQueue = 0;
     this.menuTaps = 0;
+    this.doubleTaps.clear();
     this.fireActive = false;
     this.steer.active = false;
     this.steer.thrust = 0;
