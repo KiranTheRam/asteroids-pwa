@@ -1,11 +1,12 @@
 // Roguelite upgrades panel: spend minerals on permanent bonuses.
-import { UPGRADES, COLORS } from './config.js';
+import { UPGRADES } from './config.js';
 import { getRoguelite, setRoguelite } from './storage.js';
+import { makeDialog } from './dialog.js';
 
 const $ = (id) => document.getElementById(id);
-let returnFocus = null;
+let dialog = null;
 
-function render() {
+function render(focusKey = null) {
   const rl = getRoguelite();
   const upg = rl.upgrades || {};
 
@@ -48,12 +49,13 @@ function render() {
     btn.textContent = maxed ? '—' : `${nextCost} ⬡`;
     btn.addEventListener('click', () => {
       const current = getRoguelite();
-      const cost = def.costs[(current.upgrades[def.key] || 0)];
-      if (current.minerals < cost) return;
+      const cost = def.costs[current.upgrades[def.key] || 0];
+      // Stale if bought to the max in another tab: cost is then undefined.
+      if (!(current.minerals >= cost)) { render(); return; }
       current.minerals -= cost;
       current.upgrades[def.key] = (current.upgrades[def.key] || 0) + 1;
       setRoguelite(current);
-      render();
+      render(def.key); // rebuilds the list, so put focus back afterwards
     });
 
     right.appendChild(lvlEl);
@@ -61,35 +63,20 @@ function render() {
     row.appendChild(info);
     row.appendChild(right);
     list.appendChild(row);
+    if (def.key === focusKey) (btn.disabled ? $('upg-close') : btn).focus({ preventScroll: true });
   }
 }
 
 export function initUpgradesUI() {
-  $('upg-close').addEventListener('click', closeUpgrades);
-  $('upg-close-top').addEventListener('click', closeUpgrades);
-  $('upg-open').addEventListener('click', openUpgrades);
-  $('upgrades').addEventListener('pointerdown', (e) => {
-    if (e.target === $('upgrades')) closeUpgrades();
+  dialog = makeDialog('upgrades', {
+    onOpen() {
+      render();
+      $('upgrades').querySelector('.panel').scrollTop = 0;
+    },
   });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && isUpgradesOpen()) closeUpgrades();
-  });
+  $('upg-close').addEventListener('click', dialog.close);
+  $('upg-close-top').addEventListener('click', dialog.close);
+  $('upg-open').addEventListener('click', dialog.open);
 }
 
-export function openUpgrades() {
-  returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  render();
-  $('upgrades').classList.remove('hidden');
-  $('upgrades').querySelector('.panel').scrollTop = 0;
-  requestAnimationFrame(() => $('upg-close-top').focus({ preventScroll: true }));
-}
-
-export function closeUpgrades() {
-  $('upgrades').classList.add('hidden');
-  if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
-  returnFocus = null;
-}
-
-export function isUpgradesOpen() {
-  return !$('upgrades').classList.contains('hidden');
-}
+export function openUpgrades() { dialog.open(); }

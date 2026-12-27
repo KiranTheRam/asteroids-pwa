@@ -1,6 +1,7 @@
 // Binds the DOM settings panel to the live `settings` singleton + audio mute.
-import { settings, saveSettings, resetSettings, DEFAULTS } from './settings.js';
+import { settings, saveSettings, resetSettings } from './settings.js';
 import { getMuted, toggleMute, unlock } from './audio.js';
+import { makeDialog } from './dialog.js';
 
 const $ = (id) => document.getElementById(id);
 const fmtX = (v) => Number(v).toFixed(2).replace(/0$/, '') + '×';
@@ -27,10 +28,7 @@ const TOGGLES = [
   ['sndUfo', 'set-snd-ufo'],
   ['sndPowerup', 'set-snd-powerup'],
   ['sndDeath', 'set-snd-death'],
-  // modes
-  ['planet', 'set-planet'],
-  // arcade mode + per-feature toggles
-  ['arcade', 'set-arcade'],
+  // arcade content, shared by Arcade and Planet
   ['arcHunter', 'set-arc-hunter'],
   ['arcMine', 'set-arc-mine'],
   ['arcSniper', 'set-arc-sniper'],
@@ -47,29 +45,42 @@ const TOGGLES = [
   ['arcAstParasite', 'set-arc-ast-parasite'],
 ];
 
-// Grey out individual effect rows when master Sound is off.
-function refreshSoundRows() {
-  const off = getMuted();
-  document.querySelectorAll('#settings .row.snd').forEach((row) => {
-    row.style.opacity = off ? '0.4' : '1';
-    const cb = row.querySelector('input');
-    if (cb) cb.disabled = off;
-  });
-}
+const MODES = {
+  classic: 'The original: rocks, UFOs and three power-ups.',
+  arcade: 'Classic plus the extras below. Turn off any you don\u2019t want.',
+  planet: 'Fly around a small planet, with the extras below.',
+};
+const getMode = () => (settings.planet ? 'planet' : settings.arcade ? 'arcade' : 'classic');
 
-// Grey out arcade feature rows when neither Arcade nor Planet mode is on
-// (Planet mode reuses the same arcade content toggles).
-function refreshArcadeRows() {
-  const off = !settings.arcade && !settings.planet;
-  document.querySelectorAll('#settings .arc').forEach((el) => {
-    el.style.opacity = off ? '0.4' : '1';
-    const cb = el.querySelector && el.querySelector('input');
-    if (cb) cb.disabled = off;
-  });
-}
-
+const TABS = ['game', 'controls', 'display', 'sound'];
 let onSoundChange = null;
-let returnFocus = null;
+let isRunActive = () => false;
+let dialog = null;
+let resetTimer = 0;
+
+function selectTab(name) {
+  for (const t of TABS) {
+    const on = t === name;
+    $('tab-' + t).setAttribute('aria-selected', on);
+    $('tab-' + t).tabIndex = on ? 0 : -1;
+    $('page-' + t).hidden = !on;
+  }
+  $('settings').querySelector('.pages').scrollTop = 0;
+}
+
+function syncMode() {
+  const mode = getMode();
+  for (const r of document.getElementsByName('mode')) r.checked = r.value === mode;
+  $('mode-desc').textContent = MODES[mode];
+  $('arc-content').hidden = mode === 'classic';
+}
+
+// Individual effects do nothing while the master switch is off.
+function syncSound() {
+  const off = getMuted();
+  $('set-sound').checked = !off;
+  for (const cb of document.querySelectorAll('#page-sound .tile input')) cb.disabled = off;
+}
 
 function syncToUI() {
   for (const [key, sid, oid, fmt] of SLIDERS) {
@@ -77,27 +88,71 @@ function syncToUI() {
     $(oid).textContent = fmt(settings[key]);
   }
   for (const [key, cid] of TOGGLES) $(cid).checked = settings[key];
-  $('set-sound').checked = !getMuted();
-  refreshSoundRows();
-  refreshArcadeRows();
+  syncMode();
+  syncSound();
+  $('run-note').classList.toggle('hidden', !isRunActive());
+}
+
+// RESET ALL sits next to DONE and can't be undone, so it takes a second tap.
+function disarmReset() {
+  clearTimeout(resetTimer);
+  resetTimer = 0;
+  $('set-reset').textContent = 'RESET ALL';
+  $('set-reset').classList.remove('confirm');
+}
+
+function onReset() {
+  if (!resetTimer) {
+    $('set-reset').textContent = 'TAP AGAIN';
+    $('set-reset').classList.add('confirm');
+    resetTimer = setTimeout(disarmReset, 3000);
+    return;
+  }
+  disarmReset();
+  resetSettings();
+  // Master sound is persisted separately from the per-effect settings.
+  if (getMuted()) toggleMute();
+  onSoundChange?.(getMuted());
+  syncToUI();
 }
 
 export function initSettingsUI(opts = {}) {
   onSoundChange = opts.onSoundChange || null;
+  isRunActive = opts.isRunActive || isRunActive;
+  dialog = makeDialog('settings', { onOpen: syncToUI, onClose: disarmReset });
+
+  for (const t of TABS) $('tab-' + t).addEventListener('click', () => selectTab(t));
+  $('tab-game').parentElement.addEventListener('keydown', (e) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const i = TABS.findIndex((t) => !$('page-' + t).hidden);
+    const next = TABS[(i + step + TABS.length) % TABS.length];
+    selectTab(next);
+    $('tab-' + next).focus();
+  });
+
+  for (const r of document.getElementsByName('mode')) {
+    r.addEventListener('change', () => {
+      settings.planet = r.value === 'planet';
+      settings.arcade = r.value === 'arcade';
+      saveSettings();
+      syncMode();
+    });
+  }
 
   for (const [key, sid, oid, fmt] of SLIDERS) {
     $(sid).addEventListener('input', (e) => {
       settings[key] = Number(e.target.value);
       $(oid).textContent = fmt(settings[key]);
-      saveSettings();
     });
+    $(sid).addEventListener('change', saveSettings); // once per drag, not per pixel
   }
 
   for (const [key, cid] of TOGGLES) {
     $(cid).addEventListener('change', (e) => {
       settings[key] = e.target.checked;
       saveSettings();
-      if (key === 'arcade' || key === 'planet') refreshArcadeRows();
     });
   }
 
@@ -105,53 +160,22 @@ export function initSettingsUI(opts = {}) {
     unlock();
     // toggleMute flips current state; align it with the checkbox.
     if (getMuted() === e.target.checked) toggleMute();
-    if (onSoundChange) onSoundChange(getMuted());
-    refreshSoundRows();
+    onSoundChange?.(getMuted());
+    syncSound();
   });
 
-  $('set-reset').addEventListener('click', () => {
-    resetSettings();
-    // Master sound is persisted separately from the per-effect settings.
-    // RESET should restore the complete settings panel to its defaults.
-    if (getMuted()) toggleMute();
-    if (onSoundChange) onSoundChange(getMuted());
-    syncToUI();
-  });
+  $('set-reset').addEventListener('click', onReset);
 
   // The Vibration API doesn't exist on iOS Safari — flag haptics as unsupported.
   if (!('vibrate' in navigator)) {
     const cb = $('set-haptics');
     cb.disabled = true;
-    const lbl = cb.closest('.row')?.querySelector('.lbl');
-    if (lbl) lbl.textContent = 'Haptics (unsupported here)';
+    cb.closest('.row').querySelector('.hint').textContent = 'not supported on this device';
   }
 
-  $('gear').addEventListener('click', openSettings);
-  $('set-close').addEventListener('click', closeSettings);
-  $('set-close-top').addEventListener('click', closeSettings);
-  // tap the dimmed backdrop (outside the panel) to dismiss
-  $('settings').addEventListener('pointerdown', (e) => {
-    if (e.target === $('settings')) closeSettings();
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && isSettingsOpen()) closeSettings();
-  });
+  $('gear').addEventListener('click', dialog.open);
+  $('set-close').addEventListener('click', dialog.close);
+  $('set-close-top').addEventListener('click', dialog.close);
 }
 
-export function openSettings() {
-  returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  syncToUI();
-  $('settings').classList.remove('hidden');
-  $('settings').querySelector('.panel').scrollTop = 0;
-  requestAnimationFrame(() => $('set-close-top').focus({ preventScroll: true }));
-}
-
-export function closeSettings() {
-  $('settings').classList.add('hidden');
-  if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
-  returnFocus = null;
-}
-
-export function isSettingsOpen() {
-  return !$('settings').classList.contains('hidden');
-}
+export function openSettings() { dialog.open(); }

@@ -3,15 +3,18 @@
 import { CFG, COLORS, clamp, TAU } from './config.js';
 import { Game, STATE } from './game.js';
 import { Input } from './input.js';
-import { glow, noGlow, strokeCircle, strokePoly } from './render.js';
+import {
+  CTX_OPTS, setPixelRatio, setSpriteZoom, drawSprite, glow, glowStroke, strokePath, strokeCircle, fillDot,
+} from './render.js';
 import { unlock, toggleMute, getMuted } from './audio.js';
 import { settings } from './settings.js';
-import { initSettingsUI, isSettingsOpen } from './settings-ui.js';
-import { initUpgradesUI, isUpgradesOpen, openUpgrades } from './upgrades-ui.js';
+import { initSettingsUI, openSettings } from './settings-ui.js';
+import { initUpgradesUI, openUpgrades } from './upgrades-ui.js';
+import { isDialogOpen, padNavigate } from './dialog.js';
 import { GamepadInput } from './gamepad.js';
 
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
+const ctx = canvas.getContext('2d', CTX_OPTS);
 
 const world = { w: window.innerWidth, h: window.innerHeight }; // virtual gameplay field
 const screen = { w: window.innerWidth, h: window.innerHeight }; // canvas in CSS px
@@ -30,6 +33,8 @@ const layout = {
 };
 
 let controllerConnected = false;
+let padIsStandard = false;
+let lastDraw = -Infinity; // rAF time of the last rendered frame
 
 // Hidden probe to read safe-area insets (notches, home indicator).
 const probe = document.createElement('div');
@@ -48,9 +53,12 @@ function resize() {
   const rect = canvas.getBoundingClientRect();
   const w = Math.round(rect.width) || window.innerWidth;
   const h = Math.round(rect.height) || window.innerHeight;
-  canvas.width = Math.round(w * dpr);
-  canvas.height = Math.round(h * dpr);
+  // Rotating fires several of these; only reallocate when the size changes.
+  const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  setPixelRatio(dpr);
+  lastDraw = -Infinity; // resizing clears the canvas: redraw right away
   screen.w = w; screen.h = h;
 
   const cs = getComputedStyle(probe);
@@ -155,14 +163,16 @@ if (window.visualViewport) window.visualViewport.addEventListener('resize', resi
 resize();
 
 let appliedSwap = settings.swapSides; // relayout trigger when this changes
+let appliedLandscape = layout.landscape;
 
 const game = new Game(world);
 const input = new Input(canvas, layout);
 const gamepad = new GamepadInput();
 
-// Unlock audio on every press until the context is actually running (iOS can
-// ignore the first attempt); unlock() is cheap and self-guards after priming.
-canvas.addEventListener('pointerdown', () => unlock());
+// Unlock audio on every press until the context is actually running. Touch only
+// counts as a user gesture on release, so pointerdown alone left the first run
+// silent; unlock() is cheap and self-guards after priming.
+for (const type of ['pointerdown', 'pointerup', 'keydown']) window.addEventListener(type, unlock);
 
 // UI buttons: pause + mute live in the deck's centre column.
 const BTN = 44;
@@ -175,7 +185,10 @@ const muteRect = () => layout.controlsVisible
   : offscreenRect();
 
 let muted = getMuted();
-initSettingsUI({ onSoundChange: (m) => { muted = m; } });
+initSettingsUI({
+  onSoundChange: (m) => { muted = m; },
+  isRunActive: () => game.state === STATE.PAUSED,
+});
 initUpgradesUI();
 input.addButton(pauseRect, () => {
   if (game.state === STATE.PLAYING || game.state === STATE.PAUSED) game.togglePause();
@@ -184,39 +197,47 @@ input.addButton(muteRect, () => { unlock(); muted = toggleMute(); });
 
 // Auto-pause when tab/app is hidden.
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && game.state === STATE.PLAYING) game.togglePause();
+  if (!document.hidden) return;
+  input.reset(); // releases that happen while hidden are never delivered
+  if (game.state === STATE.PLAYING) game.togglePause();
 });
 
 // ---------------- loop ----------------
 let last = performance.now();
-let acc = 0;
 let fps = 60;     // 1 / interval-between-frames (== display refresh when capped)
 let workMs = 0;   // time actually spent rendering one frame (the meaningful number)
 
+// Nothing on the menus needs full frame rate, so idle there to save battery.
+const MENU_FRAME_MS = 30, DIALOG_FRAME_MS = 100;
+
 function frame(now) {
-  let dt = (now - last) / 1000;
+  requestAnimationFrame(frame); // first, so one bad frame can't end the loop
+  const dt = Math.min(CFG.maxFrame, Math.max(0, (now - last) / 1000));
   last = now;
-  if (dt > CFG.maxFrame) dt = CFG.maxFrame;
   if (dt > 0) fps += (1 / dt - fps) * 0.1; // smoothed frame rate
 
   // relayout if the user swapped control sides in settings
   if (settings.swapSides !== appliedSwap) { appliedSwap = settings.swapSides; resize(); }
+  // held touches are anchored to where the pads were before rotating
+  if (layout.landscape !== appliedLandscape) { appliedLandscape = layout.landscape; input.reset(); }
 
-  input.update(dt);
-  const gp = gamepad.poll();
-  const hasController = !!gp || gamepad.hasKnownController();
-  if (hasController !== controllerConnected) {
-    controllerConnected = hasController;
+  input.update();
+  const gp = gamepad.poll(dt, now);
+  if (gp) padIsStandard = gp.standard;
+  if (gamepad.known !== controllerConnected) {
+    controllerConnected = gamepad.known;
     input.reset();
     resize();
+    game.autofireOn = false; // its on/off pad has just been hidden or shown
+    // The pad died or was switched off mid-fight: don't fly on without a pilot.
+    if (!controllerConnected && game.state === STATE.PLAYING) game.togglePause();
   }
   const wt0 = performance.now();
 
   // FOV: world is the play area scaled up by `fov`, so more space is visible.
   const fov = settings.fov;
   const zoom = 1 / fov;
-  world.w = layout.play.w * fov;
-  world.h = layout.play.h * fov;
+  game.resizeWorld(layout.play.w * fov, layout.play.h * fov);
 
   const playing = game.state === STATE.PLAYING;
   document.body.classList.toggle('playing', playing);
@@ -246,19 +267,29 @@ function frame(now) {
       else if (gp.fire) { game.firing = true; game.aimHasDir = false; if (game.ship) game.fireAngle = game.ship.angle; }
       if (gp.startEdge) game.togglePause();
     }
-  } else if (isSettingsOpen() || isUpgradesOpen()) {
+  } else if (isDialogOpen()) {
     input.consumeFireToggles(); input.consumeMenuTap();
     game.firing = false;
+    if (gp) padNavigate(gp.nav);
   } else {
     if (input.consumeMenuTap() > 0) game.tap();
-    if (gp && (gp.startEdge || gp.aEdge)) game.tap(); // start / restart / resume
+    if (gp?.yEdge) openSettings();
+    else if (gp?.xEdge) openUpgrades();
+    else if (gp && (gp.startEdge || gp.aEdge)) game.tap(); // start / restart / resume
     input.consumeFireToggles();
     game.firing = false;
   }
 
-  acc += dt;
-  let steps = 0;
-  while (acc >= CFG.step && steps < 240) { game.update(CFG.step); acc -= CFG.step; steps++; }
+  // Split the frame into equal steps no longer than CFG.step. Every frame then
+  // moves the world by exactly its own duration; carrying a remainder instead
+  // made 120Hz frames advance by 0, 1 or 2 steps at random, which stuttered.
+  const steps = Math.max(1, Math.ceil(dt / CFG.step - 0.1));
+  if (dt > 0) for (let i = 0; i < steps; i++) game.update(dt / steps);
+
+  const inGame = game.state === STATE.PLAYING || game.state === STATE.PAUSED;
+  const minGap = game.state === STATE.PLAYING ? 0 : isDialogOpen() ? DIALOG_FRAME_MS : MENU_FRAME_MS;
+  if (now - lastDraw < minGap - 2) return;
+  lastDraw = now;
 
   // ---- draw ----
   ctx.fillStyle = COLORS.bg;
@@ -267,20 +298,18 @@ function frame(now) {
   game.renderWorld(ctx, zoom, layout.play);
   // HUD only while playing/paused — on title & game-over it's zeros/redundant
   // and clutters the clean start screen (the overlay shows score there).
-  if (playing || game.state === STATE.PAUSED) game.renderHud(ctx, screen, layout.play, view);
-  if (playing && !settings.planet) drawShipIndicator(zoom);
+  if (inGame) game.renderHud(ctx, screen, layout.play, view);
+  setSpriteZoom(1);
+  if (playing) drawShipIndicator(zoom); // flat modes only: planet has no game.ship
 
-  const inGame = playing || game.state === STATE.PAUSED;
   if (inGame && layout.controlsVisible) drawDeck(playing);
 
   game.renderOverlay(ctx, screen);
-  if (!playing && controllerConnected && !isSettingsOpen() && !isUpgradesOpen()) drawControllerHint();
+  if (!playing && controllerConnected && !isDialogOpen()) drawControllerHint();
   if (settings.showFps) drawFps();
 
   // actual render cost this frame (excludes the wait between frames)
   workMs += (performance.now() - wt0 - workMs) * 0.1;
-
-  requestAnimationFrame(frame);
 }
 
 // Edge arrow that follows the ship when it's at/near a play-area border
@@ -297,97 +326,74 @@ function drawShipIndicator(zoom) {
 
   const cx = clamp(sx, left, right), cy = clamp(sy, top, bottom);
   const ang = Math.atan2(sy - cy, sx - cx); // points outward toward the ship
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(ang);
-  glow(ctx, COLORS.thrust, 8);
-  ctx.globalAlpha = 0.9;
-  ctx.fillStyle = COLORS.thrust;
-  ctx.beginPath();
-  ctx.moveTo(11, 0); ctx.lineTo(-6, -7); ctx.lineTo(-1, 0); ctx.lineTo(-6, 7);
-  ctx.closePath();
-  ctx.fill();
-  noGlow(ctx);
-  ctx.restore();
-  ctx.globalAlpha = 1;
+  drawSprite(ctx, 'edge', cx, cy, ang, 11, 11, (c) => {
+    glow(c, COLORS.thrust, 8);
+    c.fillStyle = COLORS.thrust;
+    c.beginPath();
+    c.moveTo(11, 0); c.lineTo(-6, -7); c.lineTo(-1, 0); c.lineTo(-6, 7);
+    c.closePath();
+    c.fill();
+  });
 }
 
 // ---------------- deck chrome ----------------
 function drawDeck(playing) {
-  if (!layout.controlsVisible) return;
-
   if (!layout.controlsOverlay) {
-    ctx.globalAlpha = 1;
-    strokePoly(ctx, [{ x: 0, y: layout.deckTop }, { x: screen.w, y: layout.deckTop }],
-      { color: '#1c1c20', width: 2, close: false });
+    ctx.beginPath();
+    ctx.moveTo(0, layout.deckTop); ctx.lineTo(screen.w, layout.deckTop);
+    strokePath(ctx, '#1c1c20');
   }
 
-  // steer pad — static base ring + centre dot
-  const s = layout.steer;
-  ctx.globalAlpha = 0.5;
-  strokeCircle(ctx, s.cx, s.cy, s.r, { color: COLORS.dim, width: 2 });
-  ctx.fillStyle = COLORS.dim;
-  ctx.beginPath(); ctx.arc(s.cx, s.cy, 3, 0, TAU); ctx.fill();
-  deckLabel('STEER', s.cx, s.cy + s.r + 14);
-  ctx.globalAlpha = 1;
-
-  // active thumbstick (when steering)
+  drawPad('STEER', layout.steer);
   if (playing && settings.indicator && input.steer.active) {
-    const st = input.steer;
-    let dx = st.x - st.ox, dy = st.y - st.oy;
-    const d = Math.hypot(dx, dy) || 1;
-    const cd = Math.min(d, s.r);
-    const kx = st.ox + (dx / d) * cd, ky = st.oy + (dy / d) * cd;
-    glow(ctx, COLORS.thrust, 8);
-    ctx.globalAlpha = 0.5 + 0.5 * st.thrust;
-    strokePoly(ctx, [{ x: st.ox, y: st.oy }, { x: kx, y: ky }],
-      { color: COLORS.thrust, width: 3, close: false });
-    ctx.beginPath(); ctx.arc(kx, ky, 10, 0, TAU);
-    ctx.fillStyle = COLORS.thrust; ctx.fill();
-    noGlow(ctx);
-    ctx.globalAlpha = 1;
+    drawThumb(input.steer, layout.steer.r, 0.5 + 0.5 * input.steer.thrust);
   }
 
   const f = layout.fire;
   if (settings.twinStick) {
     // right pad is an aim stick (mirrors the steer pad)
-    ctx.globalAlpha = 0.5;
-    strokeCircle(ctx, f.cx, f.cy, f.r, { color: COLORS.dim, width: 2 });
-    ctx.fillStyle = COLORS.dim;
-    ctx.beginPath(); ctx.arc(f.cx, f.cy, 3, 0, TAU); ctx.fill();
-    deckLabel('AIM', f.cx, f.cy + f.r + 14);
-    ctx.globalAlpha = 1;
-    if (playing && input.aim.active) {
-      const am = input.aim;
-      let dx = am.x - am.ox, dy = am.y - am.oy;
-      const d = Math.hypot(dx, dy) || 1;
-      const cd = Math.min(d, f.r);
-      const kx = am.ox + (dx / d) * cd, ky = am.oy + (dy / d) * cd;
-      glow(ctx, COLORS.thrust, 8);
-      strokePoly(ctx, [{ x: am.ox, y: am.oy }, { x: kx, y: ky }],
-        { color: COLORS.thrust, width: 3, close: false });
-      ctx.beginPath(); ctx.arc(kx, ky, 10, 0, TAU);
-      ctx.fillStyle = COLORS.thrust; ctx.fill();
-      noGlow(ctx);
-    }
+    drawPad('AIM', f);
+    if (playing && settings.indicator && input.aim.active) drawThumb(input.aim, f.r, 1);
   } else {
     // fire pad — toggles autofire; lit when ON
     const on = playing && game.autofireOn;
     const col = on ? COLORS.thrust : COLORS.fg;
-    ctx.globalAlpha = on ? 1 : (input.fireActive ? 0.85 : 0.55);
-    if (on) glow(ctx, COLORS.thrust, 14);
-    strokeCircle(ctx, f.cx, f.cy, f.r, { color: col, width: on ? 3 : 2 });
-    ctx.fillStyle = on ? 'rgba(34,211,238,0.15)' : (input.fireActive ? 'rgba(244,244,245,0.08)' : 'transparent');
-    ctx.beginPath(); ctx.arc(f.cx, f.cy, f.r, 0, TAU); ctx.fill();
-    ctx.fillStyle = col;
-    ctx.beginPath(); ctx.arc(f.cx, f.cy, 5, 0, TAU); ctx.fill();
-    noGlow(ctx);
+    const alpha = on ? 1 : (input.fireActive ? 0.85 : 0.55);
+    ctx.globalAlpha = alpha;
+    ctx.beginPath(); ctx.arc(f.cx, f.cy, f.r, 0, TAU);
+    if (on || input.fireActive) {
+      ctx.fillStyle = on ? 'rgba(34,211,238,0.15)' : 'rgba(244,244,245,0.08)';
+      ctx.fill();
+    }
+    if (on) glowStroke(ctx, col, 3); else strokePath(ctx, col);
+    fillDot(ctx, f.cx, f.cy, 5, col);
     deckLabel(on ? 'AUTO ON' : 'FIRE', f.cx, f.cy + f.r + 14);
     ctx.globalAlpha = 1;
   }
 
-  drawPause(pauseRect());
-  drawMute(muteRect());
+  drawIcon(game.state === STATE.PAUSED ? 'play' : 'pause', pauseRect());
+  drawIcon(muted ? 'muted' : 'sound', muteRect());
+}
+
+// Static base ring + centre dot.
+function drawPad(label, p) {
+  ctx.globalAlpha = 0.5;
+  strokeCircle(ctx, p.cx, p.cy, p.r, COLORS.dim);
+  fillDot(ctx, p.cx, p.cy, 3, COLORS.dim);
+  deckLabel(label, p.cx, p.cy + p.r + 14);
+  ctx.globalAlpha = 1;
+}
+
+// Line from the pad centre to the finger, with a knob clamped to the ring.
+function drawThumb(st, r, alpha) {
+  const dx = st.x - st.ox, dy = st.y - st.oy;
+  const k = Math.min(1, r / (Math.hypot(dx, dy) || 1));
+  const kx = st.ox + dx * k, ky = st.oy + dy * k;
+  ctx.beginPath(); ctx.moveTo(st.ox, st.oy); ctx.lineTo(kx, ky);
+  glowStroke(ctx, COLORS.thrust, 3, alpha);
+  ctx.globalAlpha = alpha;
+  fillDot(ctx, kx, ky, 10, COLORS.thrust);
+  ctx.globalAlpha = 1;
 }
 
 function deckLabel(text, x, y) {
@@ -404,7 +410,9 @@ function drawControllerHint() {
   ctx.font = '700 12px ui-monospace, monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'bottom';
-  ctx.fillText('CONTROLLER CONNECTED', screen.w / 2, screen.h - 24 - view.bottom);
+  // Button letters only mean something on a standard mapping.
+  const hint = padIsStandard ? 'Y/△ settings  ·  X/□ upgrades' : 'CONTROLLER CONNECTED';
+  ctx.fillText(hint, screen.w / 2, screen.h - 24 - view.bottom);
   ctx.globalAlpha = 1;
 }
 
@@ -421,47 +429,43 @@ function drawFps() {
   ctx.globalAlpha = 1;
 }
 
-function drawPause(r) {
-  ctx.globalAlpha = 0.8;
-  glow(ctx, COLORS.fg, 4);
-  ctx.fillStyle = COLORS.fg;
-  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
-  if (game.state === STATE.PAUSED) {
-    ctx.beginPath();
-    ctx.moveTo(cx - 6, cy - 9); ctx.lineTo(cx + 10, cy); ctx.lineTo(cx - 6, cy + 9);
-    ctx.closePath(); ctx.fill();
-  } else {
-    ctx.fillRect(cx - 8, cy - 9, 5, 18);
-    ctx.fillRect(cx + 3, cy - 9, 5, 18);
-  }
-  noGlow(ctx);
-  ctx.globalAlpha = 1;
-}
+const ICONS = {
+  pause(c) { c.fillRect(-8, -9, 5, 18); c.fillRect(3, -9, 5, 18); },
+  play(c) {
+    c.beginPath();
+    c.moveTo(-6, -9); c.lineTo(10, 0); c.lineTo(-6, 9);
+    c.closePath(); c.fill();
+  },
+  speaker(c) {
+    c.beginPath();
+    c.moveTo(-9, -4); c.lineTo(-4, -4); c.lineTo(1, -9);
+    c.lineTo(1, 9); c.lineTo(-4, 4); c.lineTo(-9, 4);
+    c.closePath(); c.fill();
+    c.beginPath();
+  },
+  muted(c) {
+    ICONS.speaker(c);
+    c.moveTo(5, -6); c.lineTo(13, 6);
+    c.moveTo(13, -6); c.lineTo(5, 6);
+    c.stroke();
+  },
+  sound(c) {
+    ICONS.speaker(c);
+    c.arc(4, 0, 5, -0.7, 0.7);
+    c.moveTo(4 + 9 * Math.cos(0.7), -9 * Math.sin(0.7));
+    c.arc(4, 0, 9, -0.7, 0.7);
+    c.stroke();
+  },
+};
 
-function drawMute(r) {
+function drawIcon(name, r) {
   ctx.globalAlpha = 0.8;
-  glow(ctx, COLORS.fg, 4);
-  ctx.strokeStyle = COLORS.fg;
-  ctx.fillStyle = COLORS.fg;
-  ctx.lineWidth = 2;
-  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
-  ctx.beginPath();
-  ctx.moveTo(cx - 9, cy - 4); ctx.lineTo(cx - 4, cy - 4); ctx.lineTo(cx + 1, cy - 9);
-  ctx.lineTo(cx + 1, cy + 9); ctx.lineTo(cx - 4, cy + 4); ctx.lineTo(cx - 9, cy + 4);
-  ctx.closePath(); ctx.fill();
-  if (muted) {
-    ctx.beginPath();
-    ctx.moveTo(cx + 5, cy - 6); ctx.lineTo(cx + 13, cy + 6);
-    ctx.moveTo(cx + 13, cy - 6); ctx.lineTo(cx + 5, cy + 6);
-    ctx.stroke();
-  } else {
-    ctx.beginPath();
-    ctx.arc(cx + 4, cy, 5, -0.7, 0.7);
-    ctx.moveTo(cx + 7, cy);
-    ctx.arc(cx + 4, cy, 9, -0.7, 0.7);
-    ctx.stroke();
-  }
-  noGlow(ctx);
+  drawSprite(ctx, name, r.x + r.w / 2, r.y + r.h / 2, 0, 15, 11, (c) => {
+    glow(c, COLORS.fg, 4);
+    c.fillStyle = c.strokeStyle = COLORS.fg;
+    c.lineWidth = 2;
+    ICONS[name](c);
+  });
   ctx.globalAlpha = 1;
 }
 

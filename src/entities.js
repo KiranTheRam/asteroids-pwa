@@ -1,6 +1,9 @@
 // All game entities. Each has update(dt, world) and draw(ctx). World = {w, h}.
-import { CFG, COLORS, POWERUPS, TAU, rand, randInt, clamp, lerp, angleDelta } from './config.js';
-import { glow, noGlow, strokePoly, strokeCircle, fillDot } from './render.js';
+import { CFG, COLORS, POWERUPS, TAU, rand, randInt, clamp, angleDelta } from './config.js';
+import {
+  SHAPES, glow, drawSprite, tracePoly, strokePath, strokeCircle, fillDot,
+  drawShip, drawMine, drawHunter, drawSniper, drawWell, drawPowerup,
+} from './render.js';
 import { settings } from './settings.js';
 
 // Toroidal wrap.
@@ -48,49 +51,18 @@ export class Ship {
     this.thrustPuff -= dt;
   }
 
-  // Local-space outline transformed to world.
-  outline() {
-    const r = this.radius;
-    const local = [
-      { x: r * 1.4, y: 0 },
-      { x: -r, y: -r * 0.8 },
-      { x: -r * 0.55, y: 0 },
-      { x: -r, y: r * 0.8 },
-    ];
-    const c = Math.cos(this.angle), s = Math.sin(this.angle);
-    return local.map((p) => ({
-      x: this.x + p.x * c - p.y * s,
-      y: this.y + p.x * s + p.y * c,
-    }));
-  }
-
   draw(ctx, shielded) {
     // blink while invulnerable
     if (this.invuln > 0 && Math.floor(this.invuln * 10) % 2 === 0) return;
-
-    if (this.thrusting) {
-      const r = this.radius;
-      const c = Math.cos(this.angle), s = Math.sin(this.angle);
-      const flameLen = lerp(0.9, 1.7, Math.random());
-      const flame = [
-        { x: -r * 0.55, y: -r * 0.45 },
-        { x: -r * flameLen, y: 0 },
-        { x: -r * 0.55, y: r * 0.45 },
-      ].map((p) => ({ x: this.x + p.x * c - p.y * s, y: this.y + p.x * s + p.y * c }));
-      glow(ctx, COLORS.thrust, 12);
-      strokePoly(ctx, flame, { color: COLORS.thrust, width: 2, close: false });
-    }
-
-    glow(ctx, COLORS.fg);
-    strokePoly(ctx, this.outline(), { color: COLORS.fg, width: 2 });
-
-    if (shielded) {
-      glow(ctx, COLORS.shield, 14);
-      strokeCircle(ctx, this.x, this.y, this.radius * 1.9, { color: COLORS.shield, width: 2 });
-    }
-    noGlow(ctx);
+    drawShip(ctx, this.x, this.y, this.radius, this.angle, this.thrusting, shielded);
   }
 }
+
+const ROCK_JAG = 1.12; // furthest a vertex sticks out, in radii
+const ROCK_COLORS = {
+  normal: COLORS.fg, parasite: COLORS.fg,
+  crystal: COLORS.crystal, iron: COLORS.iron, ice: COLORS.ice,
+};
 
 export class Asteroid {
   constructor(x, y, tier) {
@@ -105,14 +77,17 @@ export class Asteroid {
     this.vy = Math.sin(dir) * sp;
     this.rot = rand(0, TAU);
     this.spin = rand(-1, 1) * 0.8;
-    // jagged polygon offsets
+    // jagged outline, flat [x, y, ...] in local space
     const n = randInt(9, 13);
     this.verts = [];
     for (let i = 0; i < n; i++) {
       const a = (i / n) * TAU;
-      const rr = this.radius * rand(0.72, 1.12);
-      this.verts.push({ a, r: rr });
+      const rr = this.radius * rand(0.72, ROCK_JAG);
+      this.verts.push(Math.cos(a) * rr, Math.sin(a) * rr);
     }
+    // Wrap as soon as the outline is off-screen. A fixed larger margin left
+    // small rocks invisible for over a second on every crossing.
+    this.wrapPad = this.radius * ROCK_JAG;
     this.volatile = false; // explosive-asteroid modifier
     this.kind = 'normal'; // special type: 'crystal' | 'iron' | 'ice' | 'parasite'
     this.hp = 1;
@@ -124,45 +99,26 @@ export class Asteroid {
     this.y += this.vy * dt;
     this.rot += this.spin * dt;
     this.t += dt;
-    wrap(this, world.w, world.h, CFG.astWrapPad);
-  }
-
-  outline() {
-    const c = Math.cos(this.rot), s = Math.sin(this.rot);
-    return this.verts.map((v) => {
-      const px = Math.cos(v.a) * v.r, py = Math.sin(v.a) * v.r;
-      return { x: this.x + px * c - py * s, y: this.y + px * s + py * c };
-    });
+    wrap(this, world.w, world.h, this.wrapPad);
   }
 
   draw(ctx) {
-    // No glow here: asteroids are the most numerous object on screen and
-    // shadowBlur per-shape is what pushes frame time past the 8.3ms ProMotion
-    // needs to stay at 120Hz. They still read as bright white vector rocks.
-    const color = this.kind === 'crystal' ? COLORS.crystal
-                : this.kind === 'iron'    ? COLORS.iron
-                : this.kind === 'ice'     ? COLORS.ice
-                : this.kind === 'parasite'? COLORS.fg
-                : COLORS.fg;
-    strokePoly(ctx, this.outline(), { color, width: 2 });
+    // Asteroids are the most numerous object on screen, so they get no glow.
+    tracePoly(ctx, this.verts, this.x, this.y, this.rot);
+    strokePath(ctx, ROCK_COLORS[this.kind]);
 
-    if (this.volatile) {
-      strokeCircle(ctx, this.x, this.y, this.radius * 0.42, { color: COLORS.volatile, width: 2 });
-    }
+    if (this.volatile) strokeCircle(ctx, this.x, this.y, this.radius * 0.42, COLORS.volatile);
 
     // type-specific interior markers
     const r = this.radius;
     if (this.kind === 'crystal') {
-      // small inner diamond
-      const s = r * 0.32;
-      const pts = [{ x: 0, y: -s }, { x: s, y: 0 }, { x: 0, y: s }, { x: -s, y: 0 }]
-        .map((p) => ({ x: this.x + p.x, y: this.y + p.y }));
-      strokePoly(ctx, pts, { color: COLORS.crystal, width: 1.5 });
+      tracePoly(ctx, SHAPES.diamond(r * 0.32), this.x, this.y);
+      strokePath(ctx, COLORS.crystal, 1.5);
     } else if (this.kind === 'iron') {
       // dented inner circle (second hit indicator fades when at full hp)
       const alpha = this.hp >= 2 ? 0.7 : 0.3;
       ctx.globalAlpha = alpha;
-      strokeCircle(ctx, this.x, this.y, r * 0.38, { color: COLORS.iron, width: 1.5 });
+      strokeCircle(ctx, this.x, this.y, r * 0.38, COLORS.iron, 1.5);
       ctx.globalAlpha = 1;
     } else if (this.kind === 'ice') {
       // simple crosshair
@@ -197,6 +153,7 @@ export class Bullet {
     this.homing = !!opts.homing;
     this.color = opts.color || null;
     this.radius = CFG.bulletRadius;
+    this.struck = null; // multi-HP targets a piercing shot has already damaged
   }
 
   update(dt, world) {
@@ -243,19 +200,15 @@ export class Ufo {
 
   draw(ctx) {
     const r = this.radius;
-    const hull = [
-      { x: -r, y: 0 }, { x: -r * 0.45, y: -r * 0.35 },
-      { x: r * 0.45, y: -r * 0.35 }, { x: r, y: 0 },
-      { x: r * 0.45, y: r * 0.35 }, { x: -r * 0.45, y: r * 0.35 },
-    ].map((p) => ({ x: this.x + p.x, y: this.y + p.y }));
-    const dome = [
-      { x: -r * 0.45, y: -r * 0.35 }, { x: -r * 0.2, y: -r * 0.7 },
-      { x: r * 0.2, y: -r * 0.7 }, { x: r * 0.45, y: -r * 0.35 },
-    ].map((p) => ({ x: this.x + p.x, y: this.y + p.y }));
-    glow(ctx, COLORS.ufo, 12);
-    strokePoly(ctx, hull, { color: COLORS.ufo, width: 2 });
-    strokePoly(ctx, dome, { color: COLORS.ufo, width: 2, close: false });
-    noGlow(ctx);
+    drawSprite(ctx, 'ufo', this.x, this.y, 0, r + 2, r + 2, (c) => {
+      glow(c, COLORS.ufo, 12);
+      tracePoly(c, [-r, 0, -r * 0.45, -r * 0.35, r * 0.45, -r * 0.35,
+        r, 0, r * 0.45, r * 0.35, -r * 0.45, r * 0.35]);
+      strokePath(c, COLORS.ufo);
+      tracePoly(c, [-r * 0.45, -r * 0.35, -r * 0.2, -r * 0.7,
+        r * 0.2, -r * 0.7, r * 0.45, -r * 0.35], 0, 0, 0, false);
+      strokePath(c, COLORS.ufo);
+    });
   }
 }
 
@@ -264,14 +217,16 @@ export class Particle {
     this.x = x; this.y = y; this.vx = vx; this.vy = vy;
     this.life = life; this.maxLife = life;
     this.color = color; this.kind = kind;
-    this.angle = Math.atan2(vy, vx);
+    const sp = Math.hypot(vx, vy) || 1;
+    this.ux = vx / sp; this.uy = vy / sp; // streak direction
   }
 
-  update(dt) {
+  // `drag` is the velocity damping for this step, shared by all particles.
+  update(dt, drag) {
     this.x += this.vx * dt;
     this.y += this.vy * dt;
-    this.vx *= Math.pow(0.2, dt);
-    this.vy *= Math.pow(0.2, dt);
+    this.vx *= drag;
+    this.vy *= drag;
     this.life -= dt;
   }
 
@@ -286,11 +241,8 @@ export class Particle {
       const len = 6 * t + 2;
       ctx.beginPath();
       ctx.moveTo(this.x, this.y);
-      ctx.lineTo(this.x - Math.cos(this.angle) * len, this.y - Math.sin(this.angle) * len);
-      ctx.strokeStyle = this.color;
-      ctx.lineWidth = 2;
-      ctx.lineCap = 'round';
-      ctx.stroke();
+      ctx.lineTo(this.x - this.ux * len, this.y - this.uy * len);
+      strokePath(ctx, this.color);
     }
     ctx.globalAlpha = 1;
   }
@@ -319,23 +271,8 @@ export class PowerUp {
   get dead() { return this.life <= 0; }
 
   draw(ctx) {
-    const r = this.radius;
-    const blink = this.life < 2.5 && Math.floor(this.life * 8) % 2 === 0;
-    if (blink) return;
-    const sq = [
-      { x: -r, y: -r }, { x: r, y: -r }, { x: r, y: r }, { x: -r, y: r },
-    ].map((p) => {
-      const c = Math.cos(this.rot), s = Math.sin(this.rot);
-      return { x: this.x + p.x * c - p.y * s, y: this.y + p.x * s + p.y * c };
-    });
-    glow(ctx, this.def.color, 14);
-    strokePoly(ctx, sq, { color: this.def.color, width: 2 });
-    ctx.fillStyle = this.def.color;
-    ctx.font = `bold ${r}px ui-monospace, monospace`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(this.def.glyph, this.x, this.y + 1);
-    noGlow(ctx);
+    if (this.life < 2.5 && Math.floor(this.life * 8) % 2 === 0) return; // about to vanish
+    drawPowerup(ctx, this.x, this.y, this.radius, this.type, this.def, this.rot);
   }
 }
 
@@ -365,12 +302,7 @@ export class Hunter {
     wrap(this, world.w, world.h, this.radius);
   }
   draw(ctx) {
-    const r = this.radius, c = Math.cos(this.angle), s = Math.sin(this.angle);
-    const pts = [{ x: r * 1.6, y: 0 }, { x: -r, y: -r }, { x: -r * 0.4, y: 0 }, { x: -r, y: r }]
-      .map((p) => ({ x: this.x + p.x * c - p.y * s, y: this.y + p.x * s + p.y * c }));
-    glow(ctx, COLORS.hunter, 8);
-    strokePoly(ctx, pts, { color: COLORS.hunter, width: 2 });
-    noGlow(ctx);
+    drawHunter(ctx, this.x, this.y, this.radius, this.angle);
   }
 }
 
@@ -391,20 +323,7 @@ export class Mine {
     wrap(this, world.w, world.h, this.radius);
   }
   draw(ctx) {
-    const r = this.radius;
-    glow(ctx, COLORS.mine, 8);
-    strokeCircle(ctx, this.x, this.y, r, { color: COLORS.mine, width: 2 });
-    for (let i = 0; i < 8; i++) {
-      const a = (i / 8) * TAU;
-      ctx.beginPath();
-      ctx.moveTo(this.x + Math.cos(a) * r, this.y + Math.sin(a) * r);
-      ctx.lineTo(this.x + Math.cos(a) * (r + 5), this.y + Math.sin(a) * (r + 5));
-      ctx.strokeStyle = COLORS.mine; ctx.lineWidth = 2; ctx.stroke();
-    }
-    ctx.globalAlpha = 0.6 + 0.4 * Math.sin(this.t * 2);
-    fillDot(ctx, this.x, this.y, 3, COLORS.mine);
-    ctx.globalAlpha = 1;
-    noGlow(ctx);
+    drawMine(ctx, this.x, this.y, this.radius, this.t * 2);
   }
 }
 
@@ -430,20 +349,15 @@ export class Sniper {
     if (this.x < -this.radius * 4 || this.x > world.w + this.radius * 4) this.dead = true;
   }
   draw(ctx) {
-    const r = this.radius;
-    const pts = [{ x: 0, y: -r }, { x: r, y: 0 }, { x: 0, y: r }, { x: -r, y: 0 }]
-      .map((p) => ({ x: this.x + p.x, y: this.y + p.y }));
-    glow(ctx, COLORS.sniper, 10);
-    strokePoly(ctx, pts, { color: COLORS.sniper, width: 2 });
-    strokeCircle(ctx, this.x, this.y, r * 0.5, { color: COLORS.sniper, width: 2 });
-    if (this.charge > CFG.sniperCharge - 0.35) {
+    if (this.charge > CFG.sniperCharge - 0.35) { // telegraph the shot
       ctx.globalAlpha = 0.5;
-      strokePoly(ctx, [{ x: this.x, y: this.y },
-        { x: this.x + Math.cos(this.aim) * 1000, y: this.y + Math.sin(this.aim) * 1000 }],
-        { color: COLORS.sniper, width: 1, close: false });
+      ctx.beginPath();
+      ctx.moveTo(this.x, this.y);
+      ctx.lineTo(this.x + Math.cos(this.aim) * 1000, this.y + Math.sin(this.aim) * 1000);
+      strokePath(ctx, COLORS.sniper, 1);
       ctx.globalAlpha = 1;
     }
-    noGlow(ctx);
+    drawSniper(ctx, this.x, this.y, this.radius);
   }
 }
 
@@ -458,15 +372,6 @@ export class GravityWell {
   update(dt) { this.life -= dt; this.t += dt; }
   get dead() { return this.life <= 0; }
   draw(ctx) {
-    const a = clamp(this.life / CFG.gravityLife, 0, 1);
-    ctx.globalAlpha = 0.2 + 0.5 * a;
-    glow(ctx, COLORS.well, 10);
-    for (let i = 0; i < 3; i++) {
-      const rr = this.radius * (0.3 + i * 0.3) + Math.sin(this.t * 2 + i) * 4;
-      strokeCircle(ctx, this.x, this.y, rr, { color: COLORS.well, width: 2 });
-    }
-    fillDot(ctx, this.x, this.y, 4, COLORS.well);
-    noGlow(ctx);
-    ctx.globalAlpha = 1;
+    drawWell(ctx, this.x, this.y, this.radius, clamp(this.life / CFG.gravityLife, 0, 1), this.t);
   }
 }
