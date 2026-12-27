@@ -34,14 +34,16 @@ body {
   display: block;
 }
 
-#game {
+/* #planet is the WebGL layer under the 2D canvas; main.js shows it on demand */
+#game, #planet {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-  display: block;
   touch-action: none;
 }
+#planet { display: none; }
+#game { display: block; }
 
 .hidden { display: none !important; }
 
@@ -221,6 +223,12 @@ body.playing #gear, body.playing #upg-open { display: none; }
   color: var(--muted);
 }
 .segmented input:checked + span { background: var(--accent); color: #04181c; }
+
+/* Planet uses only a few of these, so they share one grid without headings */
+#arc-content[data-mode="planet"] :is(.flat-only, h2) { display: none; }
+#arc-content[data-mode="planet"] { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
+#arc-content[data-mode="planet"].hidden { display: none; }
+#arc-content[data-mode="planet"] .tiles:not(.flat-only) { display: contents; }
 
 /* on/off tiles: two per row, the whole tile is the target */
 .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }

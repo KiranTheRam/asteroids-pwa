@@ -27,16 +27,18 @@ function write(obj) {
   }
 }
 
-export function getHighScore() {
-  return nonNegativeInt(read().high);
+// Planet scores run far higher, so that mode keeps its own best.
+const highKey = (planet) => (planet ? 'highPlanet' : 'high');
+export function getHighScore(planet = false) {
+  return nonNegativeInt(read()[highKey(planet)]);
 }
 
-export function setHighScore(score) {
-  const data = read();
-  const current = nonNegativeInt(data.high);
+export function setHighScore(score, planet = false) {
+  const data = read(), key = highKey(planet);
+  const current = nonNegativeInt(data[key]);
   const candidate = nonNegativeInt(score);
   if (candidate > current) {
-    data.high = candidate;
+    data[key] = candidate;
     write(data);
   }
   return Math.max(current, candidate);

@@ -2,6 +2,7 @@
 import { settings, saveSettings, resetSettings } from './settings.js';
 import { getMuted, toggleMute, unlock } from './audio.js';
 import { makeDialog } from './dialog.js';
+import { planetGL } from './planet-gl.js';
 
 const $ = (id) => document.getElementById(id);
 const fmtX = (v) => Number(v).toFixed(2).replace(/0$/, '') + '×';
@@ -48,7 +49,7 @@ const TOGGLES = [
 const MODES = {
   classic: 'The original: rocks, UFOs and three power-ups.',
   arcade: 'Classic plus the extras below. Turn off any you don\u2019t want.',
-  planet: 'Fly around a small planet, with the extras below.',
+  planet: 'A twin-stick shooter on a small world. Match your weapon to each rock, boost through trouble, and beat the core to reach the next planet.',
 };
 const getMode = () => (settings.planet ? 'planet' : settings.arcade ? 'arcade' : 'classic');
 
@@ -71,7 +72,9 @@ function selectTab(name) {
 function syncMode() {
   const mode = getMode();
   for (const r of document.getElementsByName('mode')) r.checked = r.value === mode;
-  $('mode-desc').textContent = MODES[mode];
+  $('mode-desc').textContent = mode === 'planet' && !planetGL()
+    ? 'Planet mode needs WebGL 2, which isn\u2019t available here. You\u2019ll get Classic instead.' : MODES[mode];
+  $('arc-content').dataset.mode = mode;
   $('arc-content').hidden = mode === 'classic';
 }
 

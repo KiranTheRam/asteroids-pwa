@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <canvas id="planet"></canvas>
   <canvas id="game"></canvas>
 
   <button id="upg-open" aria-label="Upgrades" title="Upgrades">
@@ -65,8 +66,8 @@
               <label class="tile"><input type="checkbox" id="set-arc-mine" /><span class="lbl">Mine</span><span class="hint">proximity bomb</span><span class="tick" aria-hidden="true"></span></label>
               <label class="tile"><input type="checkbox" id="set-arc-sniper" /><span class="lbl">Sniper</span><span class="hint">aimed shots</span><span class="tick" aria-hidden="true"></span></label>
             </div>
-            <h2>Power-ups</h2>
-            <div class="tiles">
+            <h2 class="flat-only">Power-ups</h2>
+            <div class="tiles flat-only">
               <label class="tile"><input type="checkbox" id="set-arc-pierce" /><span class="lbl">Pierce</span><span class="hint">punches through</span><span class="tick" aria-hidden="true"></span></label>
               <label class="tile"><input type="checkbox" id="set-arc-homing" /><span class="lbl">Homing</span><span class="hint">seeks targets</span><span class="tick" aria-hidden="true"></span></label>
               <label class="tile"><input type="checkbox" id="set-arc-slow" /><span class="lbl">Time-slow</span><span class="hint">bullet time</span><span class="tick" aria-hidden="true"></span></label>
@@ -74,15 +75,15 @@
             </div>
             <h2>Asteroids</h2>
             <div class="tiles">
-              <label class="tile"><input type="checkbox" id="set-arc-ast-crystal" /><span class="lbl">Crystal</span><span class="hint">fast shards</span><span class="tick" aria-hidden="true"></span></label>
-              <label class="tile"><input type="checkbox" id="set-arc-ast-iron" /><span class="lbl">Iron</span><span class="hint">takes two hits</span><span class="tick" aria-hidden="true"></span></label>
-              <label class="tile"><input type="checkbox" id="set-arc-ast-ice" /><span class="lbl">Ice</span><span class="hint">many tiny shards</span><span class="tick" aria-hidden="true"></span></label>
-              <label class="tile"><input type="checkbox" id="set-arc-ast-parasite" /><span class="lbl">Parasite</span><span class="hint">releases a hunter</span><span class="tick" aria-hidden="true"></span></label>
+              <label class="tile flat-only"><input type="checkbox" id="set-arc-ast-crystal" /><span class="lbl">Crystal</span><span class="hint">fast shards</span><span class="tick" aria-hidden="true"></span></label>
+              <label class="tile flat-only"><input type="checkbox" id="set-arc-ast-iron" /><span class="lbl">Iron</span><span class="hint">takes two hits</span><span class="tick" aria-hidden="true"></span></label>
+              <label class="tile flat-only"><input type="checkbox" id="set-arc-ast-ice" /><span class="lbl">Ice</span><span class="hint">many tiny shards</span><span class="tick" aria-hidden="true"></span></label>
+              <label class="tile flat-only"><input type="checkbox" id="set-arc-ast-parasite" /><span class="lbl">Parasite</span><span class="hint">releases a hunter</span><span class="tick" aria-hidden="true"></span></label>
               <label class="tile"><input type="checkbox" id="set-arc-explosive" /><span class="lbl">Explosive</span><span class="hint">chain blasts</span><span class="tick" aria-hidden="true"></span></label>
             </div>
             <h2>Rules</h2>
             <div class="tiles">
-              <label class="tile"><input type="checkbox" id="set-arc-combo" /><span class="lbl">Combo</span><span class="hint">kill-chain bonus</span><span class="tick" aria-hidden="true"></span></label>
+              <label class="tile flat-only"><input type="checkbox" id="set-arc-combo" /><span class="lbl">Combo</span><span class="hint">kill-chain bonus</span><span class="tick" aria-hidden="true"></span></label>
               <label class="tile"><input type="checkbox" id="set-arc-gravity" /><span class="lbl">Gravity wells</span><span class="hint">pull you in</span><span class="tick" aria-hidden="true"></span></label>
             </div>
           </div>
@@ -90,7 +91,7 @@
 
         <section id="page-controls" role="tabpanel" aria-labelledby="tab-controls" hidden>
           <label class="row toggle">
-            <span class="lbl">Twin-stick aiming<span class="hint">right pad aims &amp; fires</span></span>
+            <span class="lbl">Twin-stick aiming<span class="hint">right pad aims &amp; fires (always on in Planet)</span></span>
             <input type="checkbox" id="set-twinstick" />
             <span class="switch" aria-hidden="true"></span>
           </label>

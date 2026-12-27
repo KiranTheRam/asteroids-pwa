@@ -13,7 +13,9 @@ import {
 } from './render.js';
 import { sfx } from './audio.js';
 import { settings } from './settings.js';
-import { PlanetField } from './planet.js';
+import { PlanetField, renderTitlePlanet } from './planet.js';
+import { planetGL } from './planet-gl.js';
+import { drawPlanetHud } from './planet-hud.js';
 import { getHighScore, setHighScore, getRoguelite, setRoguelite } from './storage.js';
 
 const STATE = { TITLE: 'title', PLAYING: 'playing', PAUSED: 'paused', OVER: 'over' };
@@ -66,7 +68,8 @@ export class Game {
     // can't half-apply. Classic disables everything arcade. Planet mode is a
     // spherical playfield that also enables the arcade content set.
     this.arcade = !!settings.arcade;
-    this.planetMode = !!settings.planet;
+    this.planetMode = settings.planet && !!planetGL(); // needs WebGL2
+    this.high = getHighScore(this.planetMode);
     const a = this.arcade || this.planetMode;
     this.flags = {
       hunter: a && settings.arcHunter,
@@ -139,21 +142,20 @@ export class Game {
     if ((this.rl?.upgrades?.startShield || 0) >= 1) this.pu.shield = invuln + CFG.startShieldTime;
   }
 
-  // Shared damage hook used by Planet mode. Returns true if the run ended.
-  planetDamage() {
+  // Costs a life. The caller decides what happens when none are left.
+  loseLife() {
     this.shake.add(16);
     sfx.death();
     if (settings.haptics && navigator.vibrate) navigator.vibrate(120);
     this.comboCount = 0; this.comboTimer = 0; this.mult = 1;
     this.lives--;
-    if (this.lives <= 0) {
-      this.state = STATE.OVER;
-      this.newHigh = this.score > this.high;
-      this.high = setHighScore(this.score);
-      this._awardMinerals();
-      return true;
-    }
-    return false;
+  }
+
+  endRun() {
+    this.state = STATE.OVER;
+    this.newHigh = this.score > this.high;
+    this.high = setHighScore(this.score, this.planetMode);
+    this._awardMinerals();
   }
 
   _spawnShip() {
@@ -228,7 +230,10 @@ export class Game {
   // ---------------- update ----------------
   update(dt) {
     this.shake.update(dt);
-    if (this.state === STATE.OVER) this.overTime += dt;
+    if (this.state === STATE.OVER) {
+      this.overTime += dt;
+      if (this.planetMode) this.pf.idle(dt);
+    }
     if (this.state !== STATE.PLAYING) return;
     if (this.planetMode) { this.pf.update(dt); return; }
 
@@ -747,24 +752,13 @@ export class Game {
   _damageShip() {
     const s = this.ship;
     this._burst(s.x, s.y, 30, COLORS.fg, 260, 1.4);
-    this.shake.add(16);
-    sfx.death();
-    if (settings.haptics && navigator.vibrate) navigator.vibrate(120);
-    this.comboCount = 0; this.comboTimer = 0; this.mult = 1;
-    this.lives--;
-    if (this.lives <= 0) {
-      this.ship = null;
-      this.state = STATE.OVER;
-      this.newHigh = this.score > this.high;
-      this.high = setHighScore(this.score);
-      this._awardMinerals();
-    } else {
-      this._spawnShip();
-    }
+    this.loseLife();
+    if (this.lives <= 0) { this.ship = null; this.endRun(); } else this._spawnShip();
   }
 
   _awardMinerals() {
-    const base = Math.floor(this.score / 100) + this.wave * 20;
+    // Planet's multiplier inflates scores, so they convert at a lower rate.
+    const base = Math.floor(this.score / (this.planetMode ? 1000 : 100)) + this.wave * 20;
     const bonusMult = 1 + (this.rl?.upgrades?.mineralBonus || 0) * 0.20;
     const earned = Math.floor(base * bonusMult);
     this.mineralsEarned = earned;
@@ -774,11 +768,22 @@ export class Game {
     this.rl = rl;
   }
 
+  // Whether the WebGL planet is what's behind the 2D canvas right now.
+  get showsPlanet() {
+    return this.state === STATE.TITLE ? settings.planet && !!planetGL() : this.planetMode;
+  }
+
   // ---------------- render ----------------
   renderWorld(ctx, zoom, play) {
+    if (this.showsPlanet) {
+      if (this.state !== STATE.TITLE) { this.pf.render(play, this.shake); return; }
+      const now = performance.now();
+      renderTitlePlanet(play, Math.min(0.1, (now - (this._titleT ?? now)) / 1000));
+      this._titleT = now;
+      return;
+    }
     // The title and game-over screens paint over the whole field.
     if (this.state === STATE.TITLE || this.state === STATE.OVER) return;
-    if (this.planetMode) { this.pf.render(ctx, play, this.shake); return; }
     setSpriteZoom(zoom);
     ctx.save();
     ctx.beginPath();
@@ -821,7 +826,8 @@ export class Game {
     ctx.fillText('HI ' + String(this.high).padStart(5, '0'), 18 + view.left, pad + 30);
 
     // combo multiplier
-    if (this.flags.combo && this.mult > 1) {
+    if (this.planetMode) drawPlanetHud(ctx, this.pf, play, view, this.state === STATE.PLAYING);
+    else if (this.flags.combo && this.mult > 1) {
       ctx.fillStyle = COLORS.combo;
       ctx.font = '800 20px ui-monospace, monospace';
       ctx.fillText('x' + this.mult, 18 + view.left, pad + 48);
@@ -829,6 +835,7 @@ export class Game {
 
     // lives + wave, top-right (offset to clear the gear button)
     ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
     const rx = w - 18 - view.right - 52;
     ctx.fillStyle = COLORS.dim;
     ctx.font = '600 13px ui-monospace, monospace';
@@ -849,7 +856,7 @@ export class Game {
     }
 
     // wave banner
-    if (this.waveBanner > 0 && this.state === STATE.PLAYING) {
+    if (this.waveBanner > 0 && this.state === STATE.PLAYING && !this.planetMode) {
       ctx.globalAlpha = clamp(this.waveBanner, 0, 1);
       ctx.textAlign = 'center';
       ctx.fillStyle = COLORS.fg;
@@ -909,6 +916,9 @@ export class Game {
       // keep the frozen board faintly visible behind the pause text
       ctx.fillStyle = 'rgba(8,8,10,0.62)';
       ctx.fillRect(0, 0, w, h);
+    } else if (this.showsPlanet) {
+      ctx.fillStyle = 'rgba(6,7,11,0.5)'; // dim the planet so the text reads
+      ctx.fillRect(0, 0, w, h);
     } else {
       // TITLE / OVER: a clean space backdrop instead of frozen gameplay
       if (this._bgH !== h) {
@@ -935,7 +945,7 @@ export class Game {
       this._pulseHint(ctx, cx, cy + 6, 'TAP TO START');
       ctx.fillStyle = COLORS.dim;
       ctx.font = '600 13px ui-monospace, monospace';
-      const ctrl = settings.twinStick
+      const ctrl = settings.twinStick || settings.planet
         ? 'left pad steers · right pad aims & fires'
         : 'left pad steers · right toggles autofire';
       ctx.fillText(ctrl, cx, cy + 44);

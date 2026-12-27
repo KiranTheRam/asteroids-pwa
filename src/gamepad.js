@@ -57,6 +57,11 @@ export class GamepadInput {
       // the stick clicks on standard ones, where they would pause mid-fight.
       startEdge: edge(9) || edge(8) || (!standard && (edge(10) || edge(11))),
       aEdge: edge(0),
+      // Planet mode: RT fires ahead, A / LT boost, B / X bomb, LB / RB weapons.
+      planet: {
+        fire: btn(7), boost: edge(0) || edge(6), bomb: edge(1) || edge(2),
+        swap: (edge(5) ? 1 : 0) - (edge(4) ? 1 : 0),
+      },
       xEdge: standard && edge(2),
       yEdge: standard && edge(3),
       nav: {

@@ -142,6 +142,48 @@ export const sfx = {
     noise({ dur: 0.6, gain: 0.5, lp0: 1600, lp1: 80 });
     tone({ type: 'sawtooth', f0: 220, f1: 40, dur: 0.7, gain: 0.18 });
   },
+  // ---- Planet mode ----
+  weapon(i) {
+    if (!settings.sndFire || throttled('weapon', 55)) return;
+    if (i === 0) tone({ type: 'square', f0: 540, f1: 210, dur: 0.08, gain: 0.10 });
+    else if (i === 1) tone({ type: 'triangle', f0: 1500, f1: 620, dur: 0.07, gain: 0.14 });
+    else noise({ dur: 0.11, gain: 0.10, lp0: 1500, lp1: 420 });
+  },
+  swap() {
+    if (!settings.sndPowerup) return;
+    tone({ type: 'triangle', f0: 520, f1: 780, dur: 0.07, gain: 0.14 });
+  },
+  empty() {
+    if (!settings.sndPowerup) return;
+    tone({ type: 'square', f0: 150, f1: 110, dur: 0.07, gain: 0.08 });
+  },
+  gem(k) { // climbs with the multiplier
+    if (!settings.sndPowerup || throttled('gem', 45)) return;
+    tone({ type: 'sine', f0: 700 + 900 * k, f1: 1050 + 1300 * k, dur: 0.09, gain: 0.11 });
+  },
+  boost() {
+    if (!settings.sndThrust) return;
+    noise({ dur: 0.45, gain: 0.32, lp0: 3200, lp1: 260 });
+    tone({ type: 'sawtooth', f0: 110, f1: 420, dur: 0.28, gain: 0.10 });
+  },
+  impact() {
+    if (!settings.sndExplode || throttled('impact', 60)) return;
+    noise({ dur: 0.35, gain: 0.34, lp0: 700, lp1: 60 });
+    tone({ type: 'sine', f0: 110, f1: 36, dur: 0.32, gain: 0.32 });
+  },
+  bomb() {
+    if (!settings.sndExplode) return;
+    noise({ dur: 1.1, gain: 0.6, lp0: 2600, lp1: 50 });
+    tone({ type: 'sine', f0: 170, f1: 28, dur: 0.95, gain: 0.45 });
+  },
+  arm() {
+    if (!settings.sndUfo) return;
+    for (let i = 0; i < 3; i++) tone({ type: 'square', f0: 980, f1: 980, dur: 0.05, gain: 0.07, delay: i * 0.13 });
+  },
+  swarm() {
+    if (!settings.sndUfo) return;
+    for (let i = 0; i < 4; i++) tone({ type: 'sawtooth', f0: 300 - i * 30, f1: 380 - i * 30, dur: 0.09, gain: 0.06, delay: i * 0.07 });
+  },
   wave() {
     tone({ type: 'sine', f0: 330, f1: 660, dur: 0.18, gain: 0.16 });
     tone({ type: 'sine', f0: 495, f1: 990, dur: 0.2, gain: 0.14, delay: 0.1 });

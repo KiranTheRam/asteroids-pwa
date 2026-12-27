@@ -4,9 +4,26 @@ A minimal, mobile-first PWA asteroids game — black & white vector art with pop
 color. Zero build step: plain HTML/CSS + ES modules and an HTML5 canvas.
 
 **Modes:** Classic · Arcade (extra enemies, power-ups, modifiers, asteroid types —
-all individually toggleable) · Planet (a Super Stardust-style spherical playfield).
+all individually toggleable) · Planet (a Super Stardust-style twin-stick shooter on a
+3D planet; needs WebGL 2, otherwise the game falls back to Classic).
 **Controls:** on-screen dual pads (steer + fire/twin-stick aim) or a physical
 **game controller** (Gamepad API). Permanent roguelite upgrades bought with minerals.
+
+### Planet mode
+
+Clear four waves and a boss to move on to the next planet.
+
+- **Weapons** each beat one kind of rock: Breaker → stone, Splitter → ice, Melter → gold.
+  Collect weapon cores to level them up; the core upgrades whichever colour it is showing.
+- **Boost** makes you invulnerable and smashes through rocks. **Bombs** clear the area.
+- Collect gems to raise the score multiplier. Losing a life halves it.
+
+| | Touch | Controller |
+| --- | --- | --- |
+| Move / aim and fire | left pad / right pad | left stick / right stick (RT fires ahead) |
+| Boost | button, or double-tap the left pad | A or LT |
+| Next weapon | button, or double-tap the right pad | RB / LB |
+| Bomb | button | B or X |
 
 ## Run with Docker
 
